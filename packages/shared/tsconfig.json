@@ -1,6 +1,12 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    // The package emits CommonJS (no "type": "module" in its package.json) so the
+    // CommonJS NestJS server can require it directly. nodenext resolution keeps
+    // that decision driven by package.json rather than hardcoded here.
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": ["ES2024"],
     "outDir": "./dist",
     "rootDir": "./src",
     "noEmit": false,

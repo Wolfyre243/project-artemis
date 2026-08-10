@@ -12,11 +12,12 @@ COPY packages/ ./packages/
 # Copy target server folder
 COPY server ./server/
 
+# tsx and drizzle-kit are already server devDependencies, which the frozen
+# install brings in; adding them again here targets the workspace root and fails.
 RUN pnpm install --frozen-lockfile
-RUN pnpm add -D tsx drizzle-kit
 
 # Build packages and server
-RUN pnpm --filter shared build
+RUN pnpm --filter @artemis/shared build
 RUN pnpm --filter server build
 
 FROM base AS runtime
@@ -25,6 +26,13 @@ WORKDIR /app
 COPY --from=build /app/server/dist ./server/dist
 COPY --from=build /app/server/package.json ./server/
 COPY --from=build /app/server/node_modules ./server/node_modules
+
+# The entrypoint runs migrations (drizzle-kit needs the config + generated SQL)
+# and the seed (tsx needs the TypeScript source), so both must exist at runtime.
+COPY --from=build /app/server/drizzle ./server/drizzle
+COPY --from=build /app/server/drizzle.config.ts ./server/
+COPY --from=build /app/server/tsconfig.json ./server/
+COPY --from=build /app/server/src ./server/src
 
 # Copy built package files
 COPY --from=build /app/packages ./packages
@@ -43,4 +51,4 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # Run the server
 WORKDIR /app/server
 ENTRYPOINT ["docker-entrypoint.sh"]
-CMD ["node", "dist/src/main.js"]
+CMD ["node", "dist/main.js"]

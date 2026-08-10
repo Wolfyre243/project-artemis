@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Env } from './env.schema';
 
 @Injectable()
 export class MarketDataConfigProvider {
@@ -9,11 +10,33 @@ export class MarketDataConfigProvider {
   public readonly alpacaApiKey: string | undefined;
   public readonly alpacaSecretKey: string | undefined;
 
-  constructor(private readonly config: ConfigService) {
-    this.finnhubApiKey = this.config.get('FINNHUB_API_KEY');
-    this.twelvedataApiKey = this.config.get('TWELVEDATA_API_KEY');
-    this.fmpApiKey = this.config.get('FMP_API_KEY');
-    this.alpacaApiKey = this.config.get('ALPACA_API_KEY');
-    this.alpacaSecretKey = this.config.get('ALPACA_SECRET_KEY');
+  /** Calls per minute each provider's free tier allows. */
+  public readonly finnhubRateLimitPerMinute: number;
+  public readonly twelvedataRateLimitPerMinute: number;
+
+  public readonly httpTimeoutMs: number;
+  public readonly httpMaxRetries: number;
+
+  constructor(private readonly config: ConfigService<Env, true>) {
+    this.finnhubApiKey = this.config.get('FINNHUB_API_KEY', { infer: true });
+    this.twelvedataApiKey = this.config.get('TWELVEDATA_API_KEY', {
+      infer: true,
+    });
+    this.fmpApiKey = this.config.get('FMP_API_KEY', { infer: true });
+    this.alpacaApiKey = this.config.get('ALPACA_API_KEY', { infer: true });
+    this.alpacaSecretKey = this.config.get('ALPACA_SECRET_KEY', {
+      infer: true,
+    });
+
+    this.finnhubRateLimitPerMinute = this.config.get(
+      'FINNHUB_RATE_LIMIT_PER_MINUTE',
+      { infer: true },
+    );
+    this.twelvedataRateLimitPerMinute = this.config.get(
+      'TWELVEDATA_RATE_LIMIT_PER_MINUTE',
+      { infer: true },
+    );
+    this.httpTimeoutMs = this.config.get('HTTP_TIMEOUT_MS', { infer: true });
+    this.httpMaxRetries = this.config.get('HTTP_MAX_RETRIES', { infer: true });
   }
 }

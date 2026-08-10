@@ -6,6 +6,8 @@ import { MarketDataConfigProvider } from './config/market-data.config';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  // Required for onModuleDestroy hooks (Redis quit, pg pool end) to run on SIGTERM/SIGINT.
+  app.enableShutdownHooks();
   // Retrieve .env port variable
   const systemConfig = app.get(SystemConfigProvider);
   const telegramConfig = app.get(TelegramConfigProvider);

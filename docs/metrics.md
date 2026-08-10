@@ -48,5 +48,8 @@ This document will grow as we discover more approaches to score a stock.
   signals on market state.
 
 **Sentiment analysis**
-- NLP / LLMs classify news or filings as positive/negative/neutral and produce polarity scores.
-- Social-media volume and sentiment, web traffic, credit-card data, satellite imagery of facilities, etc.
+
+- NLP / LLMs classify news or filings as positive/negative/neutral and produce
+  polarity scores.
+- Social-media volume and sentiment, web traffic, credit-card data, satellite
+  imagery of facilities, etc.

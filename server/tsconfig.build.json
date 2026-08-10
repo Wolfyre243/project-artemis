@@ -1,7 +1,13 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "rootDir": "./src"
+    "rootDir": "./src",
+    // The root tsconfig references ./server, so tsconfig.json must stay
+    // composite. Builds must not: nest-cli deletes dist on every build, and an
+    // incremental/composite build then trusts a stale .tsbuildinfo and emits
+    // only changed files, leaving dist without main.js.
+    "composite": false,
+    "incremental": false
   },
   "exclude": ["node_modules", "test", "dist", "**/*spec.ts"]
 }

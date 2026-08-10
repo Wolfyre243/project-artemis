@@ -8,11 +8,11 @@ export class SystemConfigProvider {
   public readonly port: number;
   public readonly watchlist: string[];
 
-  constructor(private readonly config: ConfigService) {
-    const rawWatchlist = config.get<string>('WATCHLIST');
+  constructor(private readonly config: ConfigService<Env, true>) {
+    const rawWatchlist = config.get('WATCHLIST', { infer: true });
 
-    this.nodeEnv = this.config.get<string>('NODE_ENV') ?? 'development';
-    this.port = this.config.get<number>('PORT') ?? 3000;
+    this.nodeEnv = this.config.get('NODE_ENV', { infer: true });
+    this.port = this.config.get('PORT', { infer: true });
     this.watchlist = rawWatchlist
       ? rawWatchlist.split(',').map((s) => s.trim().toUpperCase())
       : [];

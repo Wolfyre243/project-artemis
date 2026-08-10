@@ -3,4 +3,8 @@ packages:
   - 'server'
 allowBuilds:
   esbuild: true
+  # Optional native accelerator for msgpackr (a BullMQ dependency). Left
+  # unbuilt: msgpackr falls back to its JavaScript encoder, and job payloads
+  # here are small enough that the native speedup is irrelevant.
+  msgpackr-extract: false
   unrs-resolver: true

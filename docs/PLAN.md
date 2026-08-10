@@ -64,8 +64,13 @@ indicators) to rate how bullish/bearish a stock currently looks.
   generate buy recommendations when mention frequency, positive keywords, and
   (optionally) a same-day price surge align.
 - A 5-minute digest cron sends a Telegram summary of recent signals, buy
-  recommendations, and processed news articles so the channel stays active even
-  when no individual alert fires.
+  recommendations, and the top headlines of the window (linked to their source)
+  so the channel stays active even when no individual alert fires.
+- An hourly digest summarises what price actually did over the hour — open,
+  close, range, volume and percent change per ticker, ranked by absolute move —
+  alongside the notable headlines and their source URLs. It sends even when no
+  rule fired, because "nothing tripped a threshold" is itself worth knowing once
+  an hour.
 - Every triggered rule writes a durable row to a `signal` table — this is the
   single source of truth for anything downstream (decision engine, backtesting),
   regardless of whether it came from the WebSocket path or the news-poll path.

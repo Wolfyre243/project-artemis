@@ -8,8 +8,12 @@ code in this repository.
 Project Artemis is a trading assistant that ingests market data (prices, volume,
 news), evaluates deterministic rules against it, and sends Telegram alerts. A
 later phase adds an isolated LangChain/RAG summarization layer and a scoring
-system. **In early development** — most of the pipeline described in
-`docs/PLAN.md` does not exist yet.
+system. **Phase 1 of `docs/PLAN.md` is implemented**: ingestion (Finnhub
+WebSocket + REST polling fallback, Twelve Data quotes/bars), Redis rolling
+state, the deterministic rule engine, the cooldown gate, durable `signal` rows,
+BullMQ-dispatched Telegram alerts, broad-market news scanning with buy
+recommendations, and two Telegram digests (5-minute and hourly). Phases 2 and 3
+(AI/RAG, decision engine) are not started.
 
 Two docs carry the design intent and should be read before adding features:
 
@@ -18,6 +22,8 @@ Two docs carry the design intent and should be read before adding features:
   model, data sources, and learning objectives.
 - `docs/metrics.md` — catalogue of scoring metrics/algorithms the rule engine is
   meant to draw from.
+- `docs/algorithms/` — one document per implemented indicator (formula,
+  intuition, parameters, limitations). Add one alongside any new indicator.
 
 Architectural invariant from the plan: **AI explains, deterministic rules
 decide.** The decision engine reads structured `signal` rows only and must never
@@ -31,33 +37,50 @@ pnpm workspace. Run from repo root; server scripts via `--filter server`.
 pnpm install
 pnpm --filter server start:dev      # nest start --watch
 pnpm --filter server build          # nest build
-pnpm --filter server lint           # eslint --fix (config currently commented out)
+pnpm --filter server lint           # eslint --fix
 pnpm --filter server format         # prettier --write
 pnpm --filter server test           # jest, matches src/**/*.spec.ts
 pnpm --filter server test:watch
 pnpm --filter server test:cov
 pnpm --filter server test:e2e       # needs test/jest-e2e.json (not present yet)
+pnpm --filter server db:generate    # drizzle-kit generate (writes server/drizzle/)
 pnpm --filter server db:deploy      # drizzle-kit migrate
 pnpm --filter server db:seed        # tsx src/db/seed.ts
-pnpm --filter shared typecheck      # tsc --noEmit
+pnpm --filter server universe:refresh  # regenerate server/data/ticker-universe.json
+pnpm --filter @artemis/shared build    # tsc, required before the server typechecks
+pnpm --filter @artemis/shared typecheck
 ```
 
 Single test: `pnpm --filter server exec jest path/to/file.spec.ts -t "name"`.
 
-Migrations are generated with `pnpm --filter server exec drizzle-kit generate`
-(no wrapper script yet); output goes to `server/drizzle/`.
-
 Stack: `docker compose up` from root brings up postgres:16, redis:7-alpine, and
-the server. Requires root `.env` (`DB_USER`, `DB_PASSWORD`, `DB_NAME` — see
-`.env.example`) and `server/.env` (see `server/.env.example`). The server
-container's entrypoint runs migrations, then seeds, then starts.
+the server. Requires root `.env` (`DB_USER`, `DB_PASSWORD`, `DB_NAME`, host port
+overrides — see `.env.example`) and `server/.env` (see `server/.env.example`).
+The server container's entrypoint runs migrations, seeds, refreshes the ticker
+universe (non-fatal), then starts.
+
+Host ports are deliberately non-default (postgres 55432, redis 6380,
+server 3001) so the stack coexists with other local databases; container ports
+are unchanged. Running the server on the host at the same time as the compose
+`server` needs a different `PORT` in `server/.env`.
+
+`tsx` cannot emit decorator metadata, so scripts that boot the Nest container
+must run compiled (`node dist/main.js`), not through `tsx`.
 
 ## Layout
 
-- `server/` — NestJS app, the only real code today.
+- `server/` — NestJS app, the only real code today. Feature modules:
+  `market-data/` (adapters + registry), `state/` (Redis rolling windows),
+  `rules/` (indicators + evaluators + engine), `ingestion/` (stream, quote
+  poller, bar writer), `signals/` (cooldown gate, persistence, scoring), `news/`
+  (poller, symbol extraction, recommendations), `notifications/` (Telegram,
+  alert and digest workers), `queue/` (BullMQ wiring), `market/` (session
+  clock).
 - `packages/shared/` — `@artemis/shared`, Zod schemas + inferred types shared
-  across packages. Currently an empty barrel; DTOs shared between server and a
-  future client belong here, not duplicated.
+  across packages: `Tick`, `Quote`, `Bar`, `NewsArticle`, `Signal`. Emits
+  CommonJS so the CommonJS server can require it; run its `build` before
+  typechecking the server. DTOs shared between server and a future client belong
+  here, not duplicated.
 - `client/` — not implemented; commented out in `tsconfig.json` and
   `docker-compose.yaml`.
 
@@ -65,9 +88,10 @@ container's entrypoint runs migrations, then seeds, then starts.
 
 **Config.** Every env var is declared in `server/src/config/env.schema.ts` (Zod)
 and validated at boot via `ConfigModule.forRoot({ validate })`. Nothing reads
-`process.env` directly outside `env.schema.ts`, `drizzle.config.ts`, and
-`seed.ts`. Config is consumed through small `@Injectable()` `*ConfigProvider`
-classes grouped by concern (system, database, redis, telegram, market-data) that
+`process.env` directly outside `env.schema.ts`, `drizzle.config.ts`, `seed.ts`,
+and `src/tools/*` (standalone scripts that never boot Nest). Config is consumed
+through small `@Injectable()` `*ConfigProvider` classes grouped by concern
+(system, database, redis, telegram, market-data, ingestion, recommendation) that
 wrap `ConfigService` and expose `public readonly` fields assigned in the
 constructor. Adding a new env var means: schema entry, provider field, and an
 entry in `server/.env.example`.
@@ -98,7 +122,9 @@ helper.
 - `server/src/db/schema.ts` — tables only, one `pgTable` per entity.
 - `server/src/db/column.helpers.ts` — shared column groups (`timestamps`) spread
   into tables with `...timestamps`.
-- `server/src/db/seed.ts` — idempotent seeding via `onConflictDoUpdate`.
+- `server/src/db/seed.ts` — idempotent seeding via `onConflictDoUpdate`, keyed
+  on natural keys (`ticker.symbol`, `rule.name`); it describes desired state, so
+  re-seeding re-enables a rule disabled by hand.
 
 Schema rules:
 
@@ -114,17 +140,30 @@ Schema rules:
 - Adding or changing a table requires a generated migration — schema edits alone
   do not reach the database.
 
-## Current state (things that are stubbed or inconsistent)
+## Current state
 
-Useful to know before assuming something works:
+Phase 1 is complete and verified against live providers. Worth knowing:
 
-- `AppModule` imports nothing — `AppConfigModule`, `DatabaseModule`, and
-  `RedisModule` are not wired in, and `/health` is the only route.
-- `AppConfigModule` lists providers under `exports` but has no `providers`
-  array; `MarketDataConfigProvider` is not registered at all even though
-  `main.ts` resolves it.
-- `server/eslint.config.mjs` and `redis.service.ts` are entirely commented out.
-- `seed.ts` seeds `rule` rows with `type` and `tier` fields that do not exist on
-  the `rule` table (the corresponding pgEnums are commented out in `schema.ts`).
-- No migrations have been generated; `server/drizzle/` does not exist.
-- No tests exist yet.
+- **Rules live in the database.** `rule` rows carry `type`, `params` (jsonb),
+  `tier` and `cooldownSeconds`; `server/src/rules/rule.registry.ts` maps each
+  `rule_type` to an evaluator and is a total `Record`, so adding an enum value
+  without an evaluator is a compile error. Thresholds are tunable without a
+  redeploy — `RuleService` refreshes its cache every 60s.
+- **Indicators return `null`, never a guess.** Too little history, a zero
+  denominator or a flat sample all mean "no opinion", and rules do not fire.
+- **The gate is `SET NX EX`**, one atomic command in
+  `MarketStateService.claimCooldown` — not GET-then-SET.
+- **The hot path touches Redis only.** Bar persistence runs on its own cron; the
+  tick handler never writes to Postgres or makes a network call.
+- **Price rules are session-gated** (regular session only) unless
+  `EVALUATE_OUTSIDE_REGULAR_SESSION=true`. News rules always run.
+- `ai`-tier signals currently fall back to the template alert: the `ai-digest`
+  queue is registered but has no worker until Phase 2, and a queue with no
+  consumer would just leak.
+- `server/data/ticker-universe.json` is generated, gitignored data (~28k
+  symbols). Without it, symbol extraction degrades to cashtags only.
+- Tests are colocated `*.spec.ts` and cover the pure logic — indicators, market
+  clock, alert formatting, scoring, symbol extraction. Services with I/O are
+  currently verified by running the stack, not by unit tests.
+- `test:e2e` still points at `test/jest-e2e.json`, which does not exist.
+- `client/` is still unimplemented.

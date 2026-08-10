@@ -1,0 +1,211 @@
+import type { SignalDirection } from '@artemis/shared';
+import { escapeMarkdownV2, markdownV2Link, truncate } from './alert.formatter';
+
+/** Longest headline rendered before it is cut at a word boundary. */
+const HEADLINE_MAX_LENGTH = 110;
+
+export interface DigestSignal {
+  symbol: string;
+  ruleName: string;
+  direction: SignalDirection;
+}
+
+export interface DigestHeadline {
+  headline: string;
+  url: string | null;
+  publisher: string | null;
+  publishedAt: Date;
+  /** Tickers the article was linked to; empty for unresolved market news. */
+  symbols: string[];
+}
+
+export interface DigestRecommendation {
+  symbol: string;
+  mentionCount: number;
+}
+
+export interface PriceMove {
+  symbol: string;
+  open: number;
+  close: number;
+  high: number;
+  low: number;
+  percentChange: number | null;
+  volume: number;
+}
+
+export interface FiveMinuteDigestData {
+  signals: DigestSignal[];
+  recommendations: DigestRecommendation[];
+  headlines: DigestHeadline[];
+  /** Total articles ingested in the window, of which `headlines` is a sample. */
+  articleCount: number;
+}
+
+export interface HourlyDigestData {
+  moves: PriceMove[];
+  headlines: DigestHeadline[];
+  signalCount: number;
+  recommendations: DigestRecommendation[];
+  articleCount: number;
+}
+
+const DIRECTION_MARK: Record<SignalDirection, string> = {
+  bullish: '🟢',
+  bearish: '🔴',
+  neutral: '⚪',
+};
+
+/**
+ * The 5-minute digest.
+ *
+ * @returns null when nothing happened — a channel that pings every five minutes
+ * with "no activity" trains its readers to ignore it.
+ */
+export function formatFiveMinuteDigest(
+  data: FiveMinuteDigestData,
+): string | null {
+  const { signals, recommendations, headlines, articleCount } = data;
+
+  if (
+    signals.length === 0 &&
+    recommendations.length === 0 &&
+    articleCount === 0
+  ) {
+    return null;
+  }
+
+  const lines = ['*Artemis digest* — last 5 minutes', ''];
+
+  if (signals.length > 0) {
+    lines.push(`*Signals \\(${signals.length}\\)*`);
+    for (const signal of signals.slice(0, 10)) {
+      lines.push(
+        `${DIRECTION_MARK[signal.direction]} *${escapeMarkdownV2(signal.symbol)}* — ${escapeMarkdownV2(signal.ruleName)}`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (recommendations.length > 0) {
+    lines.push(`*Buy candidates \\(${recommendations.length}\\)*`);
+    for (const candidate of recommendations) {
+      lines.push(
+        `• *${escapeMarkdownV2(candidate.symbol)}* — ${candidate.mentionCount} mentions`,
+      );
+    }
+    lines.push('');
+  }
+
+  if (headlines.length > 0) {
+    lines.push(`*Top headlines \\(${articleCount} article\\(s\\) ingested\\)*`);
+    lines.push(...headlines.map(formatHeadline));
+  } else if (articleCount > 0) {
+    lines.push(`*Articles ingested:* ${articleCount}`);
+  }
+
+  return lines.join('\n').trimEnd();
+}
+
+/**
+ * The hourly digest: what price actually did over the hour, plus the headlines
+ * behind it. Sent even when no rule fired, because "nothing tripped a threshold"
+ * is itself worth knowing once an hour.
+ */
+export function formatHourlyDigest(data: HourlyDigestData): string | null {
+  const { moves, headlines, signalCount, recommendations, articleCount } = data;
+
+  if (moves.length === 0 && headlines.length === 0 && signalCount === 0) {
+    return null;
+  }
+
+  const lines = ['*Artemis hourly digest*', ''];
+
+  if (moves.length > 0) {
+    lines.push('*Price movement — last hour*');
+    for (const move of moves) {
+      lines.push(formatMove(move));
+    }
+    lines.push('');
+  }
+
+  if (headlines.length > 0) {
+    lines.push('*Notable headlines*');
+    lines.push(...headlines.map(formatHeadline));
+    lines.push('');
+  }
+
+  const summary = [
+    `${signalCount} signal\\(s\\)`,
+    `${articleCount} article\\(s\\)`,
+  ];
+  if (recommendations.length > 0) {
+    summary.push(
+      `${recommendations.length} buy candidate\\(s\\): ${recommendations
+        .map((candidate) => escapeMarkdownV2(candidate.symbol))
+        .join(', ')}`,
+    );
+  }
+  lines.push(`_${summary.join(' • ')}_`);
+
+  return lines.join('\n').trimEnd();
+}
+
+function formatMove(move: PriceMove): string {
+  const mark =
+    move.percentChange === null || Math.abs(move.percentChange) < 0.05
+      ? '⚪'
+      : move.percentChange > 0
+        ? '🟢'
+        : '🔴';
+
+  const change =
+    move.percentChange === null
+      ? 'n/a'
+      : `${move.percentChange > 0 ? '+' : ''}${move.percentChange.toFixed(2)}%`;
+
+  const detail = `${money(move.open)} → ${money(move.close)} \\(H ${money(move.high)} / L ${money(move.low)}\\), vol ${compactNumber(move.volume)}`;
+
+  return `${mark} *${escapeMarkdownV2(move.symbol)}* ${escapeMarkdownV2(change)} — ${detail}`;
+}
+
+function formatHeadline(item: DigestHeadline): string {
+  const tags =
+    item.symbols.length > 0
+      ? `*${escapeMarkdownV2(item.symbols.slice(0, 3).join(', '))}* — `
+      : '';
+
+  const headline = escapeMarkdownV2(
+    truncate(item.headline, HEADLINE_MAX_LENGTH),
+  );
+
+  // The publisher name carries the link, so the message stays readable; a bare
+  // URL in a digest of eight headlines is unusable on a phone.
+  const attribution = item.url
+    ? ` ${markdownV2Link(item.publisher ?? 'source', item.url)}`
+    : item.publisher
+      ? ` _${escapeMarkdownV2(item.publisher)}_`
+      : '';
+
+  return `• ${tags}${headline}${attribution}`;
+}
+
+function money(value: number): string {
+  return escapeMarkdownV2(value.toFixed(2));
+}
+
+/** 1_234_567 -> "1.2M", so volume does not dominate the line. */
+function compactNumber(value: number): string {
+  const units: [number, string][] = [
+    [1_000_000_000, 'B'],
+    [1_000_000, 'M'],
+    [1_000, 'K'],
+  ];
+
+  for (const [size, suffix] of units) {
+    if (value >= size) {
+      return escapeMarkdownV2(`${(value / size).toFixed(1)}${suffix}`);
+    }
+  }
+  return String(Math.round(value));
+}

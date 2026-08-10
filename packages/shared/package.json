@@ -2,17 +2,20 @@
   "name": "@artemis/shared",
   "version": "1.0.0",
   "description": "Shared Zod schemas and inferred TypeScript types for Project Artemis",
-  "private": "true",
-  "type": "module",
-  "main": "./src/index.ts",
-  "types": "./dist/index.ts",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.ts",
-      "default": "./dist/index.ts"
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
+    "build": "tsc",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

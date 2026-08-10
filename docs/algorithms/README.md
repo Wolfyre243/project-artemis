@@ -1,0 +1,31 @@
+# Algorithm notes
+
+One document per indicator the rule engine draws on: the formula, the intuition
+behind it, the parameters Artemis uses, and — most importantly — the known
+limitations, so a rule built on it is not treated as more authoritative than it
+is.
+
+These exist because of the learning objective in [`../PLAN.md`](../PLAN.md) §6:
+the indicators should read as a reference, not as a black box.
+
+Every indicator is a pure function in `server/src/rules/indicators/`, with a
+matching case in `server/src/rules/indicators/indicators.spec.ts`.
+
+| Indicator                                   | Rule types it feeds                  |
+| ------------------------------------------- | ------------------------------------ |
+| [pct-move](./pct-move.md)                   | `pct_move`                           |
+| [volume-ratio](./volume-ratio.md)           | `volume_ratio`                       |
+| [rsi](./rsi.md)                             | `rsi`                                |
+| [sma](./sma.md), [ema](./ema.md)            | `sma_cross`                          |
+| [headline-spike](./headline-spike.md)       | `headline_spike`, `news_sentiment`   |
+| [z-score](./z-score.md)                     | `mention_spike`, future scoring      |
+| [scoring](./scoring.md)                     | `ticker.score` / `ticker.buy_rating` |
+| [symbol-extraction](./symbol-extraction.md) | broad-market buy recommendations     |
+
+## A note on nulls
+
+Every indicator returns `null` rather than a number when its inputs cannot
+support an honest answer: too little history, a zero denominator, a flat sample
+with no scale. Rules treat `null` as "no opinion" and do not fire. This is
+deliberate — the expensive failure mode for an alerting system is not a missed
+signal, it is a confident signal computed from nothing.

@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { eq } from 'drizzle-orm';
 import * as schema from './schema';
 
 const defaultTickers = ['AAPL', 'MSFT', 'GOOGL', 'TSLA', 'NVDA'];
@@ -34,6 +33,15 @@ const defaultRules = [
     tier: 'template' as const,
     cooldownSeconds: 300,
   },
+  {
+    // Fires for symbols the broad-market news scan keeps seeing, including
+    // ones discovered off the watchlist.
+    name: 'Broad-market mention spike',
+    type: 'mention_spike' as const,
+    params: { windowMinutes: 60, mentionThreshold: 3 },
+    tier: 'template' as const,
+    cooldownSeconds: 3600,
+  },
 ];
 
 async function seed() {
@@ -52,26 +60,35 @@ async function seed() {
       .onConflictDoUpdate({
         target: schema.ticker.symbol,
         set: {
-          symbol,
+          isActive: true,
         },
       });
   }
   console.log('✅ Seeded tickers successfully.');
 
-  // Seed rules
+  // Seed rules. `rule.id` is defaultRandom(), so it can never conflict — the
+  // upsert targets the unique `rule.name` instead, which keeps reruns idempotent.
   for (const rule of defaultRules) {
     await db
       .insert(schema.rule)
       .values({
         name: rule.name,
+        type: rule.type,
         params: rule.params,
+        tier: rule.tier,
         cooldownSeconds: rule.cooldownSeconds,
         isActive: true,
       })
       .onConflictDoUpdate({
-        target: schema.rule.id,
+        target: schema.rule.name,
         set: {
-          ...rule,
+          type: rule.type,
+          params: rule.params,
+          tier: rule.tier,
+          cooldownSeconds: rule.cooldownSeconds,
+          // The seed describes the desired state, so a rule disabled by hand
+          // (during testing, say) is re-enabled by re-seeding.
+          isActive: true,
         },
       });
   }
