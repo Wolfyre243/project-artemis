@@ -1,22 +1,28 @@
-# PLAN.md — Project HADES
+# PLAN.md — Project Artemis
 
-Project requirements, architecture rationale, and roadmap. For coding rules and
-commands, see `CLAUDE.md`.
+Project requirements, architecture rationale, and roadmap.
+
+Objective: ARTEMIS's primary goal is to ingest and parse live data (including
+but not restricted to: price data, news articles, market sentiment, etc), to
+evaluate and determine an analytical score (0-100) for a stock, rating it from
+`Strong Sell` to `Strong Buy`, and a sophisticated reason why it thinks so.
+ARTEMIS should look for stocks that are not currently on our watchlist as well.
 
 ---
 
 ## 1. Project Overview
 
-HADES ingests real-time and polled market data (prices, volume, news) for a
-watchlist of tickers, evaluates deterministic rules against that data, and sends
-Telegram alerts when something notable happens (price spikes, volume anomalies,
-headline clusters). It is built as a pnpm monorepo (TypeScript/Node.js) with a
-NestJS-based `server` package and a `client` dashboard package, using Drizzle
+ARTEMIS ingests real-time and polled market data (prices, volume, news) from
+various sources like Finnhub, FMP, Alpaca, etc. and evaluates deterministic
+rules against that data. It then sends Telegram alerts when something notable
+happens (price spikes, volume anomalies, headline clusters). <br/> It is built
+as a pnpm monorepo (TypeScript/Node.js) with a NestJS-based `server` package and
+a `client` dashboard package (to be implemented in the future), using Drizzle
 ORM over a containerized PostgreSQL instance for durable storage and BullMQ +
 containerized Redis for live state and async job dispatch — the entire stack,
-including the databases, runs via a single root `docker-compose.yml`. Telegram
-alerts are sent from `server` itself via NestJS's Telegraf integration, with no
-separate bot process. Future phases add an isolated LangChain-based AI
+including the databases, runs via a single root `docker-compose.yml`. <br/>
+Telegram alerts are sent from `server` itself via NestJS's Telegraf integration,
+with no separate bot process. Future phases add an isolated LangChain-based AI
 summarization layer (RAG over past events, natural-language digests with a
 confidence %) and a technical-analysis scoring system (RSI and related
 indicators) to rate how bullish/bearish a stock currently looks.
@@ -44,12 +50,13 @@ indicators) to rate how bullish/bearish a stock currently looks.
 
 ### Phase 1 — Core Alerting Pipeline
 
-- Ingest live price ticks (WebSocket) and polled news (cron) for a configurable
-  watchlist.
+- Data ingestion: prices, volumes, fundamentals, analyst estimates, alternative
+  data (news, social media, satellite, credit-card spend, order-book data).
 - Store live state in Redis; durable history (bars, news, signals) in Postgres
   via Drizzle.
 - Deterministic rule engine computing: % move over N minutes, volume vs. rolling
-  average, RSI/moving averages, headline-count spikes.
+  average, RSI/moving averages, headline-count spikes, etc. Transform raw data
+  into predictive metrics for consumption.
 - Cooldown/dedup gate so a sustained condition doesn't spam repeat alerts.
 - Telegram notifications for templated, rule-triggered alerts.
 - Broad-market news scanning: poll general/broad news from all enabled
@@ -59,14 +66,18 @@ indicators) to rate how bullish/bearish a stock currently looks.
 - A 5-minute digest cron sends a Telegram summary of recent signals, buy
   recommendations, and processed news articles so the channel stays active even
   when no individual alert fires.
-- Every triggered rule writes a durable row to a `signals` table — this is the
+- Every triggered rule writes a durable row to a `signal` table — this is the
   single source of truth for anything downstream (decision engine, backtesting),
   regardless of whether it came from the WebSocket path or the news-poll path.
+- Store recommended stocks inside the `ticker` table, constantly updating it's
+  `buyRating`, `score`, etc. after evaluation, if applicable.
 
 ### Phase 2 — AI Summarization (RAG)
 
 - Isolated AI module, invoked only by: (a) the rule engine when a threshold
   trips a rule tagged `ai`, or (b) a scheduled cron job for periodic digests.
+- Signal generation: Statistical models or ML that output a score (e.g. expected
+  next-period return, probability of outperformance, z-score).
 - On a triggering event: build a plain-text description of the event (price
   context + recent headlines), embed it, and query a vector store for the top-k
   most similar past events for that ticker.
@@ -87,7 +98,7 @@ indicators) to rate how bullish/bearish a stock currently looks.
   and contextualize, but the deterministic decision module remains the sole
   thing that acts.
 - Decision module (deterministic, currently `log-only` for testing) evaluates
-  structured `signals` rows only — never touches AI-generated text — and can
+  structured `signal` rows only — never touches AI-generated text — and can
   eventually place paper trades (e.g. via Alpaca) once trusted.
 
 ---
@@ -107,11 +118,10 @@ indicators) to rate how bullish/bearish a stock currently looks.
 - The news poller queries both per-ticker company news for the watchlist and
   general/broad market news from every enabled adapter. General-news articles
   are normalized per related ticker, deduplicated, persisted, and fed into the
-  same headline-window and buy-recommendation pipelines. Buy recommendations
-  require a configurable mention count within a sliding window plus a matched
-  keyword; an optional `BUY_RECOMMENDATION_PRICE_SURGE_THRESHOLD` fetches a
-  real-time quote and requires the ticker's same-day percent change to exceed
-  the threshold before a recommendation is created.
+  same headline-window and buy-recommendation pipelines. An optional
+  `BUY_RECOMMENDATION_PRICE_SURGE_THRESHOLD` fetches a real-time quote and
+  requires the ticker's same-day percent change to exceed the threshold before a
+  recommendation is created.
 
 ### 4.2 Rule Engine
 
@@ -120,12 +130,15 @@ indicators) to rate how bullish/bearish a stock currently looks.
 - Runs on every tick (price path) and on every new article (news path) via the
   same downstream trigger handler — the rule engine doesn't need to know or care
   which door a signal came in through.
+- Refer to [the metrics documentation](./metrics.md) for more information on
+  recommended/possible algorithms and metrics to use inside the rule engine to
+  evaluate a stock.
 
 ### 4.3 Dedup / Cooldown Gate
 
 - Before firing anything, check a per-symbol-per-rule cooldown key in Redis;
   skip if still active.
-- On a fresh trigger: set the cooldown, write a durable row to the `signals`
+- On a fresh trigger: set the cooldown, write a durable row to the `signal`
   table, and push a job onto the queue (`template-alert` or `ai-digest`,
   depending on the rule's tier) — never await the alert send inline from the hot
   path.
@@ -139,23 +152,25 @@ indicators) to rate how bullish/bearish a stock currently looks.
 
 ### 4.5 Decision Engine
 
-- Deliberately decoupled: an independent consumer of new `signals` rows.
+- Deliberately decoupled: an independent consumer of new `signal` rows.
 - Deterministic rules only; when `tradingEnabled` and the decision isn't `hold`,
   submit an order (paper trading initially) and record it.
-- Never reads from AI-generated output (`events` table) — this is the code-level
+- Never read from AI-generated output (`event` table) — this is the code-level
   enforcement of "AI explains, deterministic rules decide."
 
 ### 4.6 Data Model (Postgres via Drizzle) — indicative, refine as needed
 
-- `signals` — every rule trigger, regardless of source path; source of truth for
+- `signal` — every rule trigger, regardless of source path; source of truth for
   decision engine + backtesting.
-- `events` — AI-generated digests + their embeddings, written after processing
+- `event` — AI-generated digests + their embeddings, written after processing
   (feeds future RAG retrieval).
-- `bars` — historical OHLCV data per ticker.
+- `bar` — historical OHLCV data per ticker.
 - `news` — historical news items, separate from the Redis-held recent headline
   cache.
-- `orders` — records of any (paper or live) trades submitted by the decision
+- `order` — records of any (paper or live) trades submitted by the decision
   engine.
+- `ticker` — the symbols to watch; starts with initial watchlist and grows as
+  ARTEMIS recommends more high potential symbols to watch.
 
 ---
 
@@ -190,16 +205,3 @@ of:
 - Documentation of the algorithms themselves: as Phase 2/3 metrics are
   implemented, produce short explanatory docs (formula, intuition, known
   limitations) alongside the code.
-
----
-
-## 7. Open Questions / Decisions to Revisit
-
-- Confirm vector store choice for RAG (e.g. pgvector on the containerized
-  Postgres vs. a dedicated vector DB) — pgvector keeps the stack minimal and is
-  referenced in the original pseudocode; if chosen, the `postgres` service in
-  `docker-compose.yml` needs to use a `pgvector`-enabled image rather than the
-  plain upstream Postgres image.
-- Define the exact rule set and thresholds per tier (`template` vs. `ai`) before
-  Phase 1 alerts go live.
-- Decide the criteria for promoting the decision engine out of `log-only` mode.
