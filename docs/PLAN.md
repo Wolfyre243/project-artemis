@@ -52,10 +52,10 @@ indicators) to rate how bullish/bearish a stock currently looks.
   average, RSI/moving averages, headline-count spikes.
 - Cooldown/dedup gate so a sustained condition doesn't spam repeat alerts.
 - Telegram notifications for templated, rule-triggered alerts.
-- Broad-market news scanning: poll general/broad news from all enabled market-data
-  adapters, extract US-equity mentions outside the watchlist, and generate buy
-  recommendations when mention frequency, positive keywords, and (optionally) a
-  same-day price surge align.
+- Broad-market news scanning: poll general/broad news from all enabled
+  market-data adapters, extract US-equity mentions outside the watchlist, and
+  generate buy recommendations when mention frequency, positive keywords, and
+  (optionally) a same-day price surge align.
 - A 5-minute digest cron sends a Telegram summary of recent signals, buy
   recommendations, and processed news articles so the channel stays active even
   when no individual alert fires.
@@ -105,13 +105,13 @@ indicators) to rate how bullish/bearish a stock currently looks.
   (rolling window + latest value + trim old entries), then evaluate rules — no
   Postgres writes and no network calls on this path.
 - The news poller queries both per-ticker company news for the watchlist and
-  general/broad market news from every enabled adapter. General-news articles are
-  normalized per related ticker, deduplicated, persisted, and fed into the same
-  headline-window and buy-recommendation pipelines. Buy recommendations require a
-  configurable mention count within a sliding window plus a matched keyword; an
-  optional `BUY_RECOMMENDATION_PRICE_SURGE_THRESHOLD` fetches a real-time quote
-  and requires the ticker's same-day percent change to exceed the threshold
-  before a recommendation is created.
+  general/broad market news from every enabled adapter. General-news articles
+  are normalized per related ticker, deduplicated, persisted, and fed into the
+  same headline-window and buy-recommendation pipelines. Buy recommendations
+  require a configurable mention count within a sliding window plus a matched
+  keyword; an optional `BUY_RECOMMENDATION_PRICE_SURGE_THRESHOLD` fetches a
+  real-time quote and requires the ticker's same-day percent change to exceed
+  the threshold before a recommendation is created.
 
 ### 4.2 Rule Engine
 
