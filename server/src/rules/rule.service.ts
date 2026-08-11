@@ -21,6 +21,15 @@ const RULE_REFRESH_INTERVAL_MS = 60_000;
 /** Floor on how often a symbol is evaluated, regardless of tick rate. */
 const MIN_EVALUATION_INTERVAL_MS = 1_000;
 
+/**
+ * Throttle entries older than this are dropped on the next refresh.
+ *
+ * Without pruning, the throttle map grows by one entry for every symbol ever
+ * evaluated — which, now that discovery evaluates candidates from across the
+ * market rather than a fixed watchlist, is unbounded.
+ */
+const THROTTLE_ENTRY_TTL_MS = 60 * 60 * 1_000;
+
 @Injectable()
 export class RuleService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RuleService.name);
@@ -70,6 +79,8 @@ export class RuleService implements OnModuleInit, OnModuleDestroy {
         }
       }, 15);
 
+      this.pruneThrottle();
+
       this.logger.log(
         `Loaded ${this.rules.length} active rule(s); lookback ${this.maxLookbackMinutes}m`,
       );
@@ -85,6 +96,18 @@ export class RuleService implements OnModuleInit, OnModuleDestroy {
 
   get activeRules(): readonly RuleDefinition[] {
     return this.rules;
+  }
+
+  /**
+   * Forgets throttle entries for symbols that have gone quiet. An entry older
+   * than the TTL can only ever pass the throttle, so dropping it changes no
+   * behaviour — it just stops the map tracking every symbol discovery has ever
+   * looked at.
+   */
+  private pruneThrottle(now: number = Date.now()): void {
+    for (const [symbol, at] of this.lastEvaluatedAt) {
+      if (now - at > THROTTLE_ENTRY_TTL_MS) this.lastEvaluatedAt.delete(symbol);
+    }
   }
 
   /**

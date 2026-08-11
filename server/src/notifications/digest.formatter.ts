@@ -21,8 +21,27 @@ export interface DigestHeadline {
 
 export interface DigestRecommendation {
   symbol: string;
-  mentionCount: number;
+  /**
+   * Null for screener-sourced candidates, which have no mention history —
+   * their justification is the move and the volume instead.
+   */
+  mentionCount: number | null;
+  kind: RecommendationKind;
+  /** Same-day percent change at admission, when the scan recorded one. */
+  percentChange: number | null;
 }
+
+/** Mirrors the `recommendation_kind` pgEnum. */
+export type RecommendationKind =
+  'news_mention' | 'mover' | 'most_active' | 'sector_screen';
+
+/** How each discovery door reads in a digest line. */
+const KIND_LABEL: Record<RecommendationKind, string> = {
+  news_mention: 'news',
+  mover: 'mover',
+  most_active: 'volume',
+  sector_screen: 'sector screen',
+};
 
 export interface PriceMove {
   symbol: string;
@@ -91,7 +110,7 @@ export function formatFiveMinuteDigest(
     lines.push(`*Buy candidates \\(${recommendations.length}\\)*`);
     for (const candidate of recommendations) {
       lines.push(
-        `• *${escapeMarkdownV2(candidate.symbol)}* — ${candidate.mentionCount} mentions`,
+        `• *${escapeMarkdownV2(candidate.symbol)}* — ${describeCandidate(candidate)}`,
       );
     }
     lines.push('');
@@ -149,6 +168,28 @@ export function formatHourlyDigest(data: HourlyDigestData): string | null {
   lines.push(`_${summary.join(' • ')}_`);
 
   return lines.join('\n').trimEnd();
+}
+
+/**
+ * Says why a candidate is in the list. Screener candidates carry no mention
+ * count, so the line leads with the move that surfaced them instead of
+ * printing "null mentions".
+ */
+function describeCandidate(candidate: DigestRecommendation): string {
+  const parts: string[] = [];
+
+  if (candidate.mentionCount !== null) {
+    parts.push(`${candidate.mentionCount} mentions`);
+  }
+  if (candidate.percentChange !== null) {
+    const sign = candidate.percentChange >= 0 ? '+' : '';
+    parts.push(
+      escapeMarkdownV2(`${sign}${candidate.percentChange.toFixed(2)}%`),
+    );
+  }
+  parts.push(escapeMarkdownV2(`via ${KIND_LABEL[candidate.kind]}`));
+
+  return parts.join(', ');
 }
 
 function formatMove(move: PriceMove): string {

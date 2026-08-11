@@ -5,6 +5,7 @@ import { MarketDataModule } from '@/market-data/market-data.module';
 import { RulesModule } from '@/rules/rules.module';
 import { SignalsModule } from '@/signals/signals.module';
 import { StateModule } from '@/state/state.module';
+import { UniverseModule } from '@/universe/universe.module';
 import { BarWriterService } from './bar-writer.service';
 import { QuotePollerService } from './quote-poller.service';
 import { StreamService } from './stream.service';
@@ -17,6 +18,7 @@ import { StreamService } from './stream.service';
     RulesModule,
     SignalsModule,
     StateModule,
+    UniverseModule,
   ],
   providers: [StreamService, QuotePollerService, BarWriterService],
   exports: [StreamService],

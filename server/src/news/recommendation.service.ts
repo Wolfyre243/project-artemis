@@ -153,6 +153,11 @@ export class RecommendationService {
         name: entry?.name ?? null,
         exchange: entry?.exchange ?? null,
         origin: 'discovered',
+        // Polled rather than streamed: a news-sourced candidate has not proven
+        // anything yet, and the socket's slots are scarce.
+        ingestTier: 'poll',
+        discoverySource: 'news',
+        discoveredAt: new Date(),
         isActive: true,
       })
       .onConflictDoUpdate({
@@ -162,6 +167,7 @@ export class RecommendationService {
 
     await this.db.insert(recommendationTable).values({
       symbol,
+      kind: 'news_mention',
       mentionCount,
       windowMinutes: this.config.windowMinutes,
       matchedKeywords,

@@ -73,6 +73,16 @@ export const envSchema = z.object({
     .int()
     .positive()
     .default(8),
+  /** Alpaca's free tier allows 200/min; stay just under it. */
+  ALPACA_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(190),
+  ALPACA_DATA_BASE_URL: z.string().url().default('https://data.alpaca.markets'),
+  FMP_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(10),
+  /**
+   * FMP's free tier is a daily quota, not a per-minute one, so the per-minute
+   * bucket alone cannot protect it. The adapter tracks a day-scoped counter in
+   * Redis and refuses once this is reached.
+   */
+  FMP_DAILY_REQUEST_BUDGET: z.coerce.number().int().positive().default(200),
   HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   HTTP_MAX_RETRIES: z.coerce.number().int().nonnegative().default(3),
 
@@ -96,6 +106,86 @@ export const envSchema = z.object({
     .default(86_400),
   /** Bars kept per symbol per interval; RSI(14) needs at least 15. */
   STATE_BAR_HISTORY_LIMIT: z.coerce.number().int().positive().default(240),
+
+  // Universe. `WATCHLIST` above is now a seed rather than the whole universe:
+  // it defines which symbols are pinned to stream slots and never demoted.
+  /**
+   * Ceiling on live WebSocket subscriptions. Finnhub's free tier caps around
+   * 50 and does not report the limit, so exceeding it fails silently — this is
+   * the guard, and it is a config value precisely so a lower real cap needs no
+   * code change.
+   */
+  STREAM_MAX_SYMBOLS: z.coerce.number().int().positive().default(50),
+  /** Ceiling on symbols covered by the bulk REST snapshot poller. */
+  POLL_MAX_SYMBOLS: z.coerce.number().int().positive().default(150),
+  UNIVERSE_REFRESH_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(60),
+  /** How often the live subscription set is diffed against the universe. */
+  STREAM_RECONCILE_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(120),
+
+  // Discovery. Setting DISCOVERY_ENABLED=false restores the pre-discovery
+  // behaviour exactly: no scans, no candidates, watchlist-only ingestion.
+  DISCOVERY_ENABLED: booleanFromEnv(true),
+  DISCOVERY_SCAN_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(900),
+  /** Liquidity floors. Below these a "signal" is usually just a wide spread. */
+  DISCOVERY_MIN_PRICE: z.coerce.number().nonnegative().default(3),
+  DISCOVERY_MIN_AVG_VOLUME: z.coerce
+    .number()
+    .int()
+    .nonnegative()
+    .default(500_000),
+  DISCOVERY_MIN_MARKET_CAP: z.coerce
+    .number()
+    .int()
+    .nonnegative()
+    .default(300_000_000),
+  /**
+   * A candidate must move this many times its sector's median absolute move to
+   * be admitted. Sector-relative by design: 4% in utilities is extraordinary,
+   * 4% in biotech is Tuesday.
+   */
+  DISCOVERY_SECTOR_RELATIVE_MULTIPLIER: z.coerce
+    .number()
+    .positive()
+    .default(2.0),
+  /** Fallback absolute move threshold when a sector sample is too small. */
+  DISCOVERY_ABSOLUTE_MOVE_THRESHOLD: z.coerce.number().positive().default(5.0),
+  /** Minimum sample before a sector median is trusted rather than ignored. */
+  SECTOR_MIN_SAMPLE_SIZE: z.coerce.number().int().positive().default(5),
+  /**
+   * Cap on uncached company-profile lookups per scan. FMP's profile endpoint
+   * takes one symbol per request against a ~250/day budget, so an uncapped
+   * scan would spend the whole day in a single pass.
+   */
+  DISCOVERY_MAX_PROFILE_LOOKUPS_PER_SCAN: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(15),
+  /**
+   * Discovered tickers alert only once their score clears this. Watchlist
+   * tickers are unaffected — the bar is higher for symbols nobody asked for.
+   */
+  DISCOVERY_ALERT_SCORE_THRESHOLD: z.coerce
+    .number()
+    .min(0)
+    .max(100)
+    .default(70),
+  /** Score at which a candidate earns a live stream slot. */
+  DISCOVERY_PROMOTION_SCORE: z.coerce.number().min(0).max(100).default(80),
+  /** A candidate that has produced no signal in this long goes dormant. */
+  DISCOVERY_CANDIDATE_TTL_HOURS: z.coerce.number().int().positive().default(48),
 });
 
 export type Env = z.infer<typeof envSchema>;

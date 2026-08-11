@@ -9,6 +9,14 @@ export interface AlertInput {
   sourcePath: string;
   triggeredAt: Date;
   metrics: SignalMetrics;
+  /** How the ticker entered the universe; absent for pre-discovery signals. */
+  origin?: 'watchlist' | 'discovered';
+  /** Sector slug, for discovered symbols the reader has never heard of. */
+  sectorSlug?: string | null;
+  score?: number | null;
+  buyRating?: string | null;
+  /** Why discovery admitted it — the kind of scan that surfaced it. */
+  discoveryReason?: string | null;
 }
 
 /**
@@ -49,10 +57,12 @@ const DIRECTION_LABEL: Record<SignalDirection, string> = {
 /** Renders a signal as a Telegram MarkdownV2 message. */
 export function formatAlert(signal: AlertInput): string {
   const lines = [
-    `${DIRECTION_LABEL[signal.direction]} *${escapeMarkdownV2(signal.symbol)}*`,
+    `${DIRECTION_LABEL[signal.direction]} *${escapeMarkdownV2(signal.symbol)}*` +
+      (signal.origin === 'discovered' ? ' 🔎 _DISCOVERED_' : ''),
     escapeMarkdownV2(signal.ruleName),
     '',
     ...formatMetrics(signal.ruleType, signal.metrics),
+    ...formatProvenance(signal),
     '',
     `_${escapeMarkdownV2(signal.sourcePath)} path • ${escapeMarkdownV2(
       signal.triggeredAt.toISOString(),
@@ -60,6 +70,35 @@ export function formatAlert(signal: AlertInput): string {
   ];
 
   return lines.join('\n');
+}
+
+/**
+ * Context a reader needs for a ticker they did not choose to follow.
+ *
+ * Watchlist alerts skip this entirely — the reader already knows what AAPL is,
+ * and repeating its sector on every alert would be noise. For a discovered
+ * symbol the opposite holds: the sector, the score and the scan that found it
+ * are the difference between an actionable alert and four unfamiliar letters.
+ */
+function formatProvenance(signal: AlertInput): string[] {
+  if (signal.origin !== 'discovered') return [];
+
+  const lines = [''];
+
+  if (signal.sectorSlug) {
+    lines.push(field('Sector', signal.sectorSlug.replace(/-/g, ' ')));
+  }
+  if (typeof signal.score === 'number') {
+    const rating = signal.buyRating
+      ? ` (${signal.buyRating.replace(/_/g, ' ')})`
+      : '';
+    lines.push(field('Score', `${signal.score.toFixed(0)}/100${rating}`));
+  }
+  if (signal.discoveryReason) {
+    lines.push(field('Found via', signal.discoveryReason));
+  }
+
+  return lines;
 }
 
 /**
@@ -83,6 +122,14 @@ function formatMetrics(ruleType: string, metrics: SignalMetrics): string[] {
         field('Volume', `${numeric(metrics.volumeRatio, 2)}× average`),
         field('This bucket', numeric(metrics.currentVolume)),
         field('Baseline', numeric(metrics.baselineVolume, 1)),
+      ];
+
+    case 'relative_volume':
+      return [
+        field('RVOL', `${numeric(metrics.relativeVolume, 2)}× typical`),
+        field('This window', numeric(metrics.currentVolume)),
+        field('Window', `${numeric(metrics.windowMinutes)}m`),
+        field('Compared against', `${numeric(metrics.sampleWindows)} windows`),
       ];
 
     case 'rsi':

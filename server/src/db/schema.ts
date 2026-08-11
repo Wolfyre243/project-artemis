@@ -26,6 +26,7 @@ import { timestamps } from './column.helpers';
 export const ruleTypeEnum = pgEnum('rule_type', [
   'pct_move',
   'volume_ratio',
+  'relative_volume',
   'rsi',
   'sma_cross',
   'headline_spike',
@@ -62,6 +63,35 @@ export const tickerOriginEnum = pgEnum('ticker_origin', [
   'discovered',
 ]);
 
+/**
+ * How a ticker is currently ingested. Deliberately separate from
+ * `ticker_origin`: origin records how a symbol arrived and never changes,
+ * while the tier is reassigned every allocation pass as symbols compete for
+ * the limited number of WebSocket slots.
+ *
+ * - `stream` — subscribed on the live socket.
+ * - `poll` — covered by the bulk REST snapshot poller instead.
+ * - `dormant` — kept for history but no longer ingested.
+ */
+export const tickerIngestTierEnum = pgEnum('ticker_ingest_tier', [
+  'stream',
+  'poll',
+  'dormant',
+]);
+
+/**
+ * Which scanner surfaced a ticker. Mirrors the shared `MarketDataSource`
+ * values plus `news`, because the broad-market news scan is a discovery door
+ * in its own right rather than a provider.
+ */
+export const discoverySourceEnum = pgEnum('discovery_source', [
+  'finnhub',
+  'twelvedata',
+  'fmp',
+  'alpaca',
+  'news',
+]);
+
 /** Coarse rating derived from `ticker.score`. */
 export const buyRatingEnum = pgEnum('buy_rating', [
   'strong_sell',
@@ -78,16 +108,102 @@ export const recommendationStatusEnum = pgEnum('recommendation_status', [
   'rejected',
 ]);
 
+/** Which scan admitted a candidate, and therefore which metrics justify it. */
+export const recommendationKindEnum = pgEnum('recommendation_kind', [
+  'news_mention',
+  'mover',
+  'most_active',
+  'sector_screen',
+]);
+
+/**
+ * The industry buckets candidates are allocated across, so a single hot sector
+ * cannot consume the whole candidate pool. `slug` is the natural key the seed
+ * upserts on, in the same style as `ticker.symbol` and `rule.name`.
+ */
+export const sector = pgTable('sector', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  slug: varchar('slug', { length: 64 }).notNull().unique(),
+  name: varchar('name', { length: 100 }).notNull(),
+  /** Ceiling on how many discovered candidates this sector may hold at once. */
+  candidateQuota: integer('candidate_quota').notNull().default(12),
+  isActive: boolean('is_active').notNull().default(true),
+});
+
+/**
+ * A sector's aggregate behaviour at one point in time, captured on every
+ * discovery scan. Sector-relative scoring reads the most recent row: a 4% move
+ * means something very different in utilities than in biotech, and this is what
+ * lets the filter and the scorer tell those apart.
+ */
+export const sectorSnapshot = pgTable(
+  'sector_snapshot',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    sectorId: uuid('sector_id')
+      .notNull()
+      .references(() => sector.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    capturedAt: timestamp('captured_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    /**
+     * Median |percent change| across the scanned sample — a *dispersion*
+     * measure: how far a typical member of this sector moved, in either
+     * direction. This is the denominator the discovery filter divides by.
+     */
+    medianAbsPercentChange: doublePrecision('median_abs_percent_change'),
+    /**
+     * Signed market-wide average change — a *drift* measure: how much of a
+     * member's move is simply the sector moving. Deliberately a separate
+     * column from the median above, because averaging cancels opposing moves
+     * out and the two numbers answer different questions.
+     */
+    averagePercentChange: doublePrecision('average_percent_change'),
+    medianRelativeVolume: doublePrecision('median_relative_volume'),
+    /** How many symbols the medians were computed from. */
+    sampleSize: integer('sample_size').notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    index('sector_snapshot_sector_captured_at_idx').on(
+      table.sectorId,
+      table.capturedAt.desc(),
+    ),
+  ],
+);
+
 export const ticker = pgTable('ticker', {
   symbol: varchar('symbol', { length: 10 }).primaryKey(),
   name: varchar('name', { length: 255 }),
   exchange: varchar('exchange', { length: 50 }),
   isActive: boolean('is_active').notNull().default(true),
   origin: tickerOriginEnum('origin').notNull().default('watchlist'),
+  ingestTier: tickerIngestTierEnum('ingest_tier').notNull().default('poll'),
+  sectorId: uuid('sector_id').references((): AnyPgColumn => sector.id, {
+    // A sector is a classification, not an owner — losing it must not delete
+    // the ticker or its price history.
+    onDelete: 'set null',
+    onUpdate: 'cascade',
+  }),
+  /** Finer than the sector, e.g. "Semiconductors". From the provider profile. */
+  industry: varchar('industry', { length: 255 }),
   /** 0-100 analytical score; null until the ticker has been evaluated once. */
   score: real('score'),
+  /** `score` renormalised against the ticker's own sector; null when unknown. */
+  sectorRelativeScore: real('sector_relative_score'),
   buyRating: buyRatingEnum('buy_rating'),
   lastEvaluatedAt: timestamp('last_evaluated_at', { withTimezone: true }),
+  /** Which scanner surfaced this ticker; null for the seeded watchlist. */
+  discoverySource: discoverySourceEnum('discovery_source'),
+  discoveredAt: timestamp('discovered_at', { withTimezone: true }),
+  /** Last tick or quote actually ingested — drives demotion of dead symbols. */
+  lastPriceAt: timestamp('last_price_at', { withTimezone: true }),
+  marketCap: bigint('market_cap', { mode: 'number' }),
+  /** Average daily volume, for the liquidity floor. */
+  avgVolume: bigint('avg_volume', { mode: 'number' }),
   addedAt: timestamp('added_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -230,9 +346,11 @@ export const bar = pgTable(
 );
 
 /**
- * A buy candidate surfaced by broad-market news scanning — a symbol that is not
- * (yet) on the watchlist but cleared the mention-frequency, keyword and
- * optional price-surge thresholds.
+ * A buy candidate surfaced by one of the discovery scans — a symbol that is not
+ * (yet) on the watchlist but cleared that scan's thresholds. `kind` says which
+ * door it came through, which in turn says which of the nullable metric columns
+ * carry the justification: mention counts for `news_mention`, relative volume
+ * and percent change for the screener kinds.
  */
 export const recommendation = pgTable(
   'recommendation',
@@ -244,12 +362,21 @@ export const recommendation = pgTable(
         onDelete: 'cascade',
         onUpdate: 'cascade',
       }),
-    /** Mentions counted inside `windowMinutes` at the time of the trigger. */
-    mentionCount: integer('mention_count').notNull(),
-    windowMinutes: integer('window_minutes').notNull(),
+    kind: recommendationKindEnum('kind').notNull().default('news_mention'),
+    /**
+     * Mentions counted inside `windowMinutes` at the time of the trigger.
+     * Null for screener-sourced candidates, which have no mention history.
+     */
+    mentionCount: integer('mention_count'),
+    windowMinutes: integer('window_minutes'),
     matchedKeywords: jsonb('matched_keywords').notNull().$type<string[]>(),
     /** Same-day percent change at trigger time; null when the check is off. */
     percentChange: doublePrecision('percent_change'),
+    /** Volume against the symbol's own average — the screener's core metric. */
+    relativeVolume: doublePrecision('relative_volume'),
+    /** How far the move stood out against its sector's median at admission. */
+    sectorRelativeScore: real('sector_relative_score'),
+    avgVolume: bigint('avg_volume', { mode: 'number' }),
     status: recommendationStatusEnum('status').notNull().default('pending'),
     ...timestamps,
   },

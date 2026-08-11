@@ -93,6 +93,13 @@ export class TwelveDataAdapter implements MarketDataAdapter {
     companyNews: false,
     generalNews: false,
     bars: true,
+    screener: false,
+    profile: false,
+    sectorPerformance: false,
+    // 8 credits/min makes a multi-symbol request pointless here: the credit
+    // cost scales with the symbol count, so it buys latency, not headroom.
+    bulkQuote: false,
+    bulkBars: false,
   };
 
   private readonly logger = new Logger(TwelveDataAdapter.name);

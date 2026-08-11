@@ -6,12 +6,13 @@ import {
 } from '@nestjs/common';
 import type { Tick } from '@artemis/shared';
 import { IngestionConfigProvider } from '@/config/ingestion.config';
-import { SystemConfigProvider } from '@/config/system.config';
+import { UniverseConfigProvider } from '@/config/universe.config';
 import type { StreamHandle } from '@/market-data/market-data.adapter';
 import { MarketDataRegistry } from '@/market-data/market-data.registry';
 import { RuleService } from '@/rules/rule.service';
 import { SignalService } from '@/signals/signal.service';
 import { MarketStateService } from '@/state/market-state.service';
+import { UniverseService } from '@/universe/universe.service';
 
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
@@ -30,6 +31,7 @@ export class StreamService implements OnApplicationBootstrap, OnModuleDestroy {
   private handle?: StreamHandle;
   private reconnectTimer?: NodeJS.Timeout;
   private reconnectAttempts = 0;
+  private reconcileTimer?: NodeJS.Timeout;
   private shuttingDown = false;
 
   /** Last tick time per symbol, so the poller can detect a silent socket. */
@@ -40,8 +42,9 @@ export class StreamService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly state: MarketStateService,
     private readonly rules: RuleService,
     private readonly signals: SignalService,
-    private readonly system: SystemConfigProvider,
+    private readonly universe: UniverseService,
     private readonly config: IngestionConfigProvider,
+    private readonly universeConfig: UniverseConfigProvider,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -51,17 +54,58 @@ export class StreamService implements OnApplicationBootstrap, OnModuleDestroy {
       );
       return;
     }
-    if (this.system.watchlist.length === 0) {
-      this.logger.warn('Watchlist is empty — not opening a stream');
+    if (this.universe.streamSymbols().length === 0) {
+      this.logger.warn('Universe has no stream symbols — not opening a stream');
       return;
     }
     await this.connect();
+
+    // The universe changes underneath us as candidates are discovered and
+    // retired. Diffing the live set against it beats reconnecting: a reconnect
+    // would drop ticks for every other symbol just to add one.
+    this.reconcileTimer = setInterval(() => {
+      void this.reconcile();
+    }, this.universeConfig.streamReconcileIntervalSeconds * 1_000);
+    this.reconcileTimer.unref();
   }
 
   async onModuleDestroy(): Promise<void> {
     this.shuttingDown = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     await this.handle?.close();
+  }
+
+  /**
+   * Brings the socket's subscription set in line with the universe, sending
+   * only the difference.
+   */
+  async reconcile(): Promise<void> {
+    if (!this.handle || this.shuttingDown) return;
+
+    try {
+      const desired = new Set(this.universe.streamSymbols());
+      const live = new Set(this.handle.subscribed());
+
+      const added = [...desired].filter((symbol) => !live.has(symbol));
+      const removed = [...live].filter((symbol) => !desired.has(symbol));
+
+      if (added.length === 0 && removed.length === 0) return;
+
+      await this.handle.subscribe(added);
+      await this.handle.unsubscribe(removed);
+
+      // Drop staleness history for symbols no longer streamed, so the map does
+      // not accumulate an entry per symbol ever discovered.
+      for (const symbol of removed) this.lastTickAt.delete(symbol);
+
+      this.logger.log(
+        `Stream reconciled: +${added.length} / -${removed.length} ` +
+          `(${this.handle.subscribed().length} live)`,
+      );
+    } catch (error) {
+      this.logger.error(`Stream reconcile failed: ${(error as Error).message}`);
+    }
   }
 
   /** Milliseconds since the last tick for a symbol, or null if none yet. */
@@ -85,8 +129,12 @@ export class StreamService implements OnApplicationBootstrap, OnModuleDestroy {
       return;
     }
 
+    // Re-read on every connect: a reconnect after an outage should pick up
+    // whatever the universe looks like now, not what it looked like at boot.
+    const symbols = [...this.universe.streamSymbols()];
+
     try {
-      this.handle = await adapter.connectStream(this.system.watchlist, {
+      this.handle = await adapter.connectStream(symbols, {
         onTick: (tick) => this.onTick(tick),
         onError: (error) => this.logger.error(`Stream error: ${error.message}`),
         onClose: ({ code, reason }) => {
@@ -98,8 +146,16 @@ export class StreamService implements OnApplicationBootstrap, OnModuleDestroy {
 
       this.reconnectAttempts = 0;
       this.logger.log(
-        `Streaming ${adapter.name} for ${this.system.watchlist.join(', ')}`,
+        `Streaming ${adapter.name} for ${symbols.length} symbol(s)`,
       );
+      if (symbols.length >= this.universeConfig.streamMaxSymbols) {
+        // Providers enforce their socket cap by silently dropping the excess,
+        // so hitting the configured ceiling is worth saying out loud.
+        this.logger.warn(
+          `Stream is at its ${this.universeConfig.streamMaxSymbols}-symbol ` +
+            'ceiling — candidates beyond it are polled instead',
+        );
+      }
     } catch (error) {
       this.logger.error(`Stream connect failed: ${(error as Error).message}`);
       this.scheduleReconnect();

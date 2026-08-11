@@ -68,6 +68,67 @@ describe('computeScore', () => {
   });
 });
 
+describe('computeScore with sector context', () => {
+  const calm = { sectorMedianAbsMove: 1, symbolAbsMove: 6 };
+  const violent = { sectorMedianAbsMove: 6, symbolAbsMove: 1 };
+
+  it('is unchanged when no context is supplied', () => {
+    expect(computeScore([signal()], now)).toBe(
+      computeScore([signal()], now, undefined),
+    );
+  });
+
+  it('is unchanged when the sector has no usable median', () => {
+    const baseline = computeScore([signal()], now);
+
+    expect(
+      computeScore([signal()], now, {
+        sectorMedianAbsMove: null,
+        symbolAbsMove: 6,
+      }),
+    ).toBe(baseline);
+    expect(
+      computeScore([signal()], now, {
+        sectorMedianAbsMove: 0,
+        symbolAbsMove: 6,
+      }),
+    ).toBe(baseline);
+  });
+
+  it('scores an outsized move for its sector above an ordinary one', () => {
+    const standout = computeScore([signal()], now, calm) as number;
+    const ordinary = computeScore([signal()], now, violent) as number;
+
+    expect(standout).toBeGreaterThan(ordinary);
+  });
+
+  it('bounds the multiplier, so a near-flat sector cannot run away', () => {
+    const extreme = computeScore([signal()], now, {
+      sectorMedianAbsMove: 0.0001,
+      symbolAbsMove: 10,
+    }) as number;
+    const capped = computeScore([signal()], now, {
+      sectorMedianAbsMove: 1,
+      symbolAbsMove: 2,
+    }) as number;
+
+    // Both hit the 2x ceiling, so they score identically.
+    expect(extreme).toBeCloseTo(capped, 10);
+  });
+
+  it('does not scale news rules, which are not sector-relative', () => {
+    const newsOnly = [signal({ ruleType: 'headline_spike' })];
+
+    expect(computeScore(newsOnly, now, calm)).toBe(
+      computeScore(newsOnly, now, violent),
+    );
+  });
+
+  it('still returns null with no signals, context or not', () => {
+    expect(computeScore([], now, calm)).toBeNull();
+  });
+});
+
 describe('toBuyRating', () => {
   it('buckets the range', () => {
     expect(toBuyRating(5)).toBe('strong_sell');

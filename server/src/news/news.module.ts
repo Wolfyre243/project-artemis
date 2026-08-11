@@ -5,6 +5,7 @@ import { MarketDataModule } from '@/market-data/market-data.module';
 import { RulesModule } from '@/rules/rules.module';
 import { SignalsModule } from '@/signals/signals.module';
 import { StateModule } from '@/state/state.module';
+import { UniverseModule } from '@/universe/universe.module';
 import { NewsPollerService } from './news-poller.service';
 import { NewsService } from './news.service';
 import { RecommendationService } from './recommendation.service';
@@ -18,6 +19,7 @@ import { TickerUniverseService } from './ticker-universe.service';
     RulesModule,
     SignalsModule,
     StateModule,
+    UniverseModule,
   ],
   providers: [
     TickerUniverseService,

@@ -9,6 +9,9 @@ import {
   signal as signalTable,
   ticker as tickerTable,
 } from '@/db/schema';
+import { DiscoveryConfigProvider } from '@/config/discovery.config';
+import { SectorService } from '@/discovery/sector.service';
+import { sectorRelativeScore } from '@/discovery/discovery.filter';
 import { computeScore, toBuyRating } from './scoring';
 import {
   ALERTS_QUEUE,
@@ -24,6 +27,13 @@ export type SignalRow = typeof signalTable.$inferSelect;
 const SCORING_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 /**
+ * Bars used to measure the symbol's own move for sector comparison. A full
+ * regular session is 390 minutes, so this covers most of one without depending
+ * on history the Redis window may not be holding.
+ */
+const SCORING_BAR_LOOKBACK = 240;
+
+/**
  * The dedup/cooldown gate (`docs/PLAN.md` §4.3).
  *
  * Everything that fires goes through here, from either ingestion path, in this
@@ -37,6 +47,8 @@ export class SignalService {
   constructor(
     @Inject(DATABASE_CLIENT_TOKEN) private readonly db: DatabaseClient,
     private readonly state: MarketStateService,
+    private readonly sectors: SectorService,
+    private readonly discovery: DiscoveryConfigProvider,
     @InjectQueue(ALERTS_QUEUE) private readonly alerts: Queue<TemplateAlertJob>,
   ) {}
 
@@ -102,15 +114,21 @@ export class SignalService {
       return null;
     }
 
-    // `ai`-tier rules route here too: the Phase 2 digest worker does not exist
-    // yet, and dropping the alert would be worse than sending the template.
-    await this.alerts.add(
-      TEMPLATE_ALERT_JOB,
-      { signalId: row.id },
-      { jobId: row.id },
-    );
+    // Rescore before the alert decision, not after: the gate below reads the
+    // score, and a stale one would judge this signal on the evidence that
+    // existed before it.
+    const score = await this.rescore(symbol, now);
 
-    await this.rescore(symbol, now);
+    if (await this.shouldAlert(symbol, score)) {
+      // `ai`-tier rules route here too: the Phase 2 digest worker does not
+      // exist yet, and dropping the alert would be worse than sending the
+      // template.
+      await this.alerts.add(
+        TEMPLATE_ALERT_JOB,
+        { signalId: row.id },
+        { jobId: row.id },
+      );
+    }
 
     this.logger.log(
       `SIGNAL ${symbol} "${rule.name}" ${result.direction} (${sourcePath})`,
@@ -119,13 +137,54 @@ export class SignalService {
   }
 
   /**
+   * Whether a persisted signal also becomes a Telegram alert.
+   *
+   * The signal row is written unconditionally — durable truth is never gated
+   * (`docs/PLAN.md` §4.5), and the decision engine and backtester must see
+   * every trigger. Only the notification is filtered.
+   *
+   * Watchlist symbols always alert: the user asked for them by name. Symbols
+   * Artemis found on its own have to earn it, because the discovery scans
+   * evaluate a few hundred candidates rather than five and every one of them
+   * tripping a rule into the channel would make the channel useless. A
+   * suppressed signal still surfaces in the five-minute and hourly digests, so
+   * nothing is lost — it just is not a standalone ping.
+   */
+  private async shouldAlert(
+    symbol: string,
+    score: number | null,
+  ): Promise<boolean> {
+    const [row] = await this.db
+      .select({ origin: tickerTable.origin })
+      .from(tickerTable)
+      .where(eq(tickerTable.symbol, symbol))
+      .limit(1);
+
+    // An unknown symbol is not a discovered one; fall back to alerting rather
+    // than silently swallowing a signal for a ticker row that went missing.
+    if (row?.origin !== 'discovered') return true;
+
+    if (score === null || score < this.discovery.alertScoreThreshold) {
+      this.logger.debug(
+        `Held alert for discovered ${symbol}: score ${score?.toFixed(1) ?? 'n/a'} ` +
+          `below ${this.discovery.alertScoreThreshold}`,
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
    * Recomputes the ticker's 0-100 score from its recent signals.
    *
    * Reads structured signal rows only — never AI output — which is the
    * code-level form of "AI explains, deterministic rules decide".
    * See `docs/algorithms/scoring.md`.
+   *
+   * @returns the new score, or null when there was nothing to score.
    */
-  private async rescore(symbol: string, now: number): Promise<void> {
+  private async rescore(symbol: string, now: number): Promise<number | null> {
     const since = new Date(now - SCORING_WINDOW_MS);
 
     const rows = await this.db
@@ -143,23 +202,80 @@ export class SignalService {
         ),
       );
 
-    const score = computeScore(
-      rows.map((row) => ({
-        ruleType: row.ruleType,
-        direction: row.direction,
-        triggeredAt: row.triggeredAt.getTime(),
-      })),
-      now,
-    );
-    if (score === null) return;
+    const scorable = rows.map((row) => ({
+      ruleType: row.ruleType,
+      direction: row.direction,
+      triggeredAt: row.triggeredAt.getTime(),
+    }));
+
+    const context = await this.sectorContext(symbol);
+    const score = computeScore(scorable, now, context ?? undefined);
+    if (score === null) return null;
 
     await this.db
       .update(tickerTable)
       .set({
         score,
+        sectorRelativeScore: sectorRelativeScore(
+          context?.symbolAbsMove ?? 0,
+          context?.sectorMedianAbsMove ?? null,
+        ),
         buyRating: toBuyRating(score),
         lastEvaluatedAt: new Date(now),
       })
       .where(eq(tickerTable.symbol, symbol));
+
+    return score;
+  }
+
+  /**
+   * How this symbol's recent move compares with its sector's.
+   *
+   * Both halves are computed from data already at hand — the symbol's move
+   * from the Redis bar window, the sector's median from the last discovery
+   * snapshot — so scoring stays free of network calls. Returns null whenever
+   * either half is unknown, and `computeScore` then behaves exactly as it did
+   * before sector context existed rather than scoring against a guess.
+   */
+  private async sectorContext(symbol: string): Promise<{
+    sectorMedianAbsMove: number | null;
+    symbolAbsMove: number | null;
+  } | null> {
+    try {
+      const [row] = await this.db
+        .select({ sectorId: tickerTable.sectorId })
+        .from(tickerTable)
+        .where(eq(tickerTable.symbol, symbol))
+        .limit(1);
+
+      const slug = this.sectors.slugForId(row?.sectorId ?? null);
+      if (!slug) return null;
+
+      const stats = await this.sectors.latestStats();
+      const median = stats.get(slug)?.medianAbsPercentChange ?? null;
+      if (median === null) return null;
+
+      return {
+        sectorMedianAbsMove: median,
+        symbolAbsMove: await this.absMoveFromBars(symbol),
+      };
+    } catch (error) {
+      // Sector context is an enhancement, never a prerequisite: a failure here
+      // must not stop a signal from being scored at all.
+      this.logger.warn(
+        `Sector context unavailable for ${symbol}: ${(error as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  /** Absolute percent change across the bar history Redis is holding. */
+  private async absMoveFromBars(symbol: string): Promise<number | null> {
+    const bars = await this.state.getBars(symbol, '1m', SCORING_BAR_LOOKBACK);
+    const first = bars[0];
+    const last = bars[bars.length - 1];
+
+    if (!first || !last || first.open <= 0) return null;
+    return Math.abs(((last.close - first.open) / first.open) * 100);
   }
 }

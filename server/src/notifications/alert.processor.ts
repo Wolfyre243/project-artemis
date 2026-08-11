@@ -1,9 +1,15 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Inject, Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { DATABASE_CLIENT_TOKEN, type DatabaseClient } from '@/db/db.module';
-import { rule as ruleTable, signal as signalTable } from '@/db/schema';
+import {
+  recommendation as recommendationTable,
+  rule as ruleTable,
+  sector as sectorTable,
+  signal as signalTable,
+  ticker as tickerTable,
+} from '@/db/schema';
 import { ALERTS_QUEUE, type TemplateAlertJob } from '@/queue/queue.constants';
 import { formatAlert } from './alert.formatter';
 import { TelegramService } from './telegram.service';
@@ -39,9 +45,15 @@ export class AlertProcessor extends WorkerHost {
         metrics: signalTable.metrics,
         ruleName: ruleTable.name,
         ruleType: ruleTable.type,
+        origin: tickerTable.origin,
+        sectorSlug: sectorTable.slug,
+        score: tickerTable.score,
+        buyRating: tickerTable.buyRating,
       })
       .from(signalTable)
       .innerJoin(ruleTable, eq(signalTable.ruleId, ruleTable.id))
+      .innerJoin(tickerTable, eq(signalTable.symbol, tickerTable.symbol))
+      .leftJoin(sectorTable, eq(tickerTable.sectorId, sectorTable.id))
       .where(eq(signalTable.id, job.data.signalId))
       .limit(1);
 
@@ -61,9 +73,59 @@ export class AlertProcessor extends WorkerHost {
         sourcePath: row.sourcePath,
         triggeredAt: row.triggeredAt,
         metrics: row.metrics,
+        origin: row.origin,
+        sectorSlug: row.sectorSlug,
+        score: row.score,
+        buyRating: row.buyRating,
+        discoveryReason:
+          row.origin === 'discovered'
+            ? await this.discoveryReason(row.symbol)
+            : null,
       }),
     );
 
     this.logger.log(`Alert sent for ${row.symbol} "${row.ruleName}"`);
   }
+
+  /**
+   * The most recent scan that admitted this symbol, phrased for a reader.
+   *
+   * Best-effort: a discovered ticker whose recommendation rows have been
+   * cleaned up still gets its alert, just without the provenance line.
+   */
+  private async discoveryReason(symbol: string): Promise<string | null> {
+    const [row] = await this.db
+      .select({
+        kind: recommendationTable.kind,
+        mentionCount: recommendationTable.mentionCount,
+        relativeVolume: recommendationTable.relativeVolume,
+        percentChange: recommendationTable.percentChange,
+      })
+      .from(recommendationTable)
+      .where(eq(recommendationTable.symbol, symbol))
+      .orderBy(desc(recommendationTable.createdAt))
+      .limit(1);
+
+    if (!row) return null;
+
+    const detail: string[] = [];
+    if (row.mentionCount !== null) detail.push(`${row.mentionCount} mentions`);
+    if (row.percentChange !== null) {
+      detail.push(`${row.percentChange.toFixed(2)}% move`);
+    }
+    if (row.relativeVolume !== null) {
+      detail.push(`${row.relativeVolume.toFixed(1)}x volume`);
+    }
+
+    const label = KIND_LABEL[row.kind] ?? row.kind;
+    return detail.length > 0 ? `${label} — ${detail.join(', ')}` : label;
+  }
 }
+
+/** How each discovery door reads in an alert. */
+const KIND_LABEL: Record<string, string> = {
+  news_mention: 'news scan',
+  mover: 'movers scan',
+  most_active: 'volume scan',
+  sector_screen: 'sector screen',
+};

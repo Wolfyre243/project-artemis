@@ -12,6 +12,8 @@ import { RedisModule } from './redis/redis.module';
 import { RulesModule } from './rules/rules.module';
 import { SignalsModule } from './signals/signals.module';
 import { StateModule } from './state/state.module';
+import { UniverseModule } from './universe/universe.module';
+import { DiscoveryModule } from './discovery/discovery.module';
 
 @Module({
   imports: [
@@ -25,8 +27,10 @@ import { StateModule } from './state/state.module';
     QueueModule,
     SignalsModule,
     NotificationsModule,
+    UniverseModule,
     IngestionModule,
     NewsModule,
+    DiscoveryModule,
   ],
   controllers: [AppController],
   providers: [],

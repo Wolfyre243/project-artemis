@@ -1,6 +1,8 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { MarketDataSource } from '@artemis/shared';
+import { AlpacaAdapter } from './alpaca.adapter';
 import { FinnhubAdapter } from './finnhub.adapter';
+import { FmpAdapter } from './fmp.adapter';
 import { CapabilityName, MarketDataAdapter } from './market-data.adapter';
 import { TwelveDataAdapter } from './twelvedata.adapter';
 
@@ -16,8 +18,13 @@ export class MarketDataRegistry implements OnModuleInit {
   private readonly logger = new Logger(MarketDataRegistry.name);
   private readonly adapters: MarketDataAdapter[];
 
-  constructor(finnhub: FinnhubAdapter, twelveData: TwelveDataAdapter) {
-    this.adapters = [finnhub, twelveData];
+  constructor(
+    finnhub: FinnhubAdapter,
+    alpaca: AlpacaAdapter,
+    fmp: FmpAdapter,
+    twelveData: TwelveDataAdapter,
+  ) {
+    this.adapters = [finnhub, alpaca, fmp, twelveData];
   }
 
   onModuleInit(): void {
@@ -44,7 +51,10 @@ export class MarketDataRegistry implements OnModuleInit {
 
   /**
    * The adapter to prefer for a capability. Order in the constructor is the
-   * preference order: Finnhub first (broadest coverage), Twelve Data as backup.
+   * preference order: Finnhub first (the live stream and the broadest news
+   * coverage), then Alpaca (the only bulk quote/bar endpoints, and the movers
+   * lists), then FMP (sector classification, on a strict daily budget), with
+   * Twelve Data last as the bars fallback.
    */
   primaryFor(capability: CapabilityName): MarketDataAdapter | undefined {
     return this.withCapability(capability)[0];

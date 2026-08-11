@@ -7,10 +7,10 @@ import {
 import { SchedulerRegistry } from '@nestjs/schedule';
 import type { NewsArticle } from '@artemis/shared';
 import { IngestionConfigProvider } from '@/config/ingestion.config';
-import { SystemConfigProvider } from '@/config/system.config';
 import { MarketDataRegistry } from '@/market-data/market-data.registry';
 import { RuleService } from '@/rules/rule.service';
 import { SignalService } from '@/signals/signal.service';
+import { UniverseService } from '@/universe/universe.service';
 import { NewsService } from './news.service';
 import { RecommendationService } from './recommendation.service';
 
@@ -36,7 +36,7 @@ export class NewsPollerService
     private readonly recommendations: RecommendationService,
     private readonly rules: RuleService,
     private readonly signals: SignalService,
-    private readonly system: SystemConfigProvider,
+    private readonly universe: UniverseService,
     private readonly config: IngestionConfigProvider,
     private readonly scheduler: SchedulerRegistry,
   ) {}
@@ -96,9 +96,17 @@ export class NewsPollerService
     }
   }
 
+  /**
+   * Per-ticker news for the streamed tier only.
+   *
+   * This endpoint is one request per symbol against a 60/min budget, so it
+   * deliberately does not follow the full universe: the polled tier's news
+   * coverage comes from the general feed and the symbol extractor instead.
+   */
   private async fetchCompanyNews(): Promise<NewsArticle[]> {
     const adapter = this.registry.primaryFor('companyNews');
-    if (!adapter || this.system.watchlist.length === 0) return [];
+    const symbols = this.universe.streamSymbols();
+    if (!adapter || symbols.length === 0) return [];
 
     const to = new Date();
     const from = new Date(
@@ -106,7 +114,7 @@ export class NewsPollerService
     );
 
     const articles: NewsArticle[] = [];
-    for (const symbol of this.system.watchlist) {
+    for (const symbol of symbols) {
       try {
         articles.push(...(await adapter.getCompanyNews(symbol, from, to)));
       } catch (error) {

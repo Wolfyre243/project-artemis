@@ -192,7 +192,14 @@ describe('formatHourlyDigest', () => {
   it('summarises counts and names buy candidates', () => {
     const message = formatHourlyDigest({
       ...base,
-      recommendations: [{ symbol: 'NDAQ', mentionCount: 8 }],
+      recommendations: [
+        {
+          symbol: 'NDAQ',
+          mentionCount: 8,
+          kind: 'news_mention',
+          percentChange: null,
+        },
+      ],
     }) as string;
 
     expect(message).toContain('3 signal\\(s\\)');

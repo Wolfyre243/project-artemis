@@ -11,16 +11,19 @@ the indicators should read as a reference, not as a black box.
 Every indicator is a pure function in `server/src/rules/indicators/`, with a
 matching case in `server/src/rules/indicators/indicators.spec.ts`.
 
-| Indicator                                   | Rule types it feeds                  |
-| ------------------------------------------- | ------------------------------------ |
-| [pct-move](./pct-move.md)                   | `pct_move`                           |
-| [volume-ratio](./volume-ratio.md)           | `volume_ratio`                       |
-| [rsi](./rsi.md)                             | `rsi`                                |
-| [sma](./sma.md), [ema](./ema.md)            | `sma_cross`                          |
-| [headline-spike](./headline-spike.md)       | `headline_spike`, `news_sentiment`   |
-| [z-score](./z-score.md)                     | `mention_spike`, future scoring      |
-| [scoring](./scoring.md)                     | `ticker.score` / `ticker.buy_rating` |
-| [symbol-extraction](./symbol-extraction.md) | broad-market buy recommendations     |
+| Indicator                                               | Rule types it feeds                    |
+| ------------------------------------------------------- | -------------------------------------- |
+| [pct-move](./pct-move.md)                               | `pct_move`                             |
+| [volume-ratio](./volume-ratio.md)                       | `volume_ratio`                         |
+| [relative-volume](./relative-volume.md)                 | `relative_volume`                      |
+| [rsi](./rsi.md)                                         | `rsi`                                  |
+| [sma](./sma.md), [ema](./ema.md)                        | `sma_cross`                            |
+| [headline-spike](./headline-spike.md)                   | `headline_spike`, `news_sentiment`     |
+| [z-score](./z-score.md)                                 | `mention_spike`, future scoring        |
+| [scoring](./scoring.md)                                 | `ticker.score` / `ticker.buy_rating`   |
+| [sector-relative-scoring](./sector-relative-scoring.md) | `ticker.sector_relative_score`, quotas |
+| [symbol-extraction](./symbol-extraction.md)             | broad-market buy recommendations       |
+| [discovery-screening](./discovery-screening.md)         | which symbols get ingested at all      |
 
 ## A note on nulls
 

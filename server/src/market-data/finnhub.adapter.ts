@@ -75,6 +75,13 @@ export class FinnhubAdapter implements MarketDataAdapter {
     companyNews: true,
     generalNews: true,
     bars: false, // /stock/candle is premium-only on the free tier.
+    // No screener, no profile endpoint on the free tier, and /quote is one
+    // symbol per call — discovery relies on Alpaca and FMP for all of these.
+    screener: false,
+    profile: false,
+    sectorPerformance: false,
+    bulkQuote: false,
+    bulkBars: false,
   };
 
   private readonly logger = new Logger(FinnhubAdapter.name);
@@ -139,10 +146,35 @@ export class FinnhubAdapter implements MarketDataAdapter {
       socket.once('error', (error: Error) => reject(error));
     });
 
-    for (const symbol of symbols) {
-      socket.send(JSON.stringify({ type: 'subscribe', symbol }));
-    }
-    this.logger.log(`Subscribed to ${symbols.length} symbol(s)`);
+    // Tracked rather than derived from the constructor argument: the universe
+    // changes while the socket is open, so `close()` must unsubscribe what is
+    // actually live, not what was live at connect time.
+    const live = new Set<string>();
+
+    const send = (type: 'subscribe' | 'unsubscribe', symbol: string): void => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({ type, symbol }));
+    };
+
+    const subscribe = async (next: readonly string[]): Promise<void> => {
+      for (const symbol of next) {
+        if (live.has(symbol)) continue;
+        send('subscribe', symbol);
+        live.add(symbol);
+      }
+      await Promise.resolve();
+    };
+
+    const unsubscribe = async (gone: readonly string[]): Promise<void> => {
+      for (const symbol of gone) {
+        if (!live.delete(symbol)) continue;
+        send('unsubscribe', symbol);
+      }
+      await Promise.resolve();
+    };
+
+    await subscribe(symbols);
+    this.logger.log(`Subscribed to ${live.size} symbol(s)`);
 
     socket.on('message', (raw: Buffer) => {
       this.handleMessage(raw, handlers);
@@ -153,14 +185,12 @@ export class FinnhubAdapter implements MarketDataAdapter {
     );
 
     return {
+      subscribe,
+      unsubscribe,
+      subscribed: () => [...live],
       close: async () => {
-        for (const symbol of symbols) {
-          if (socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: 'unsubscribe', symbol }));
-          }
-        }
+        await unsubscribe([...live]);
         socket.close();
-        await Promise.resolve();
       },
     };
   }

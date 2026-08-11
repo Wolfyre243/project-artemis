@@ -2,7 +2,21 @@ import { defineRelations } from 'drizzle-orm';
 import * as schema from './schema';
 
 export const relations = defineRelations(schema, (r) => ({
+  sector: {
+    tickers: r.many.ticker(),
+    snapshots: r.many.sectorSnapshot(),
+  },
+  sectorSnapshot: {
+    sector: r.one.sector({
+      from: r.sectorSnapshot.sectorId,
+      to: r.sector.id,
+    }),
+  },
   ticker: {
+    sector: r.one.sector({
+      from: r.ticker.sectorId,
+      to: r.sector.id,
+    }),
     tickerNews: r.many.tickerNews(),
     news: r.many.news({
       from: r.ticker.symbol.through(r.tickerNews.symbol),

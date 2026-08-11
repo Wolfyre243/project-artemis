@@ -1,9 +1,12 @@
 import type {
   Bar,
   BarInterval,
+  CompanyProfile,
   MarketDataSource,
   NewsArticle,
   Quote,
+  ScreenerCandidate,
+  SectorPerformance,
   Tick,
 } from '@artemis/shared';
 
@@ -19,13 +22,36 @@ export interface AdapterCapabilities {
   companyNews: boolean;
   generalNews: boolean;
   bars: boolean;
+  /** Ranked lists of symbols: biggest movers, most active. */
+  screener: boolean;
+  /** Sector, industry and market cap for a symbol. */
+  profile: boolean;
+  /** Market-wide per-sector performance, for sector-relative comparison. */
+  sectorPerformance: boolean;
+  /**
+   * Many symbols per request. This is what makes tracking a few hundred
+   * symbols affordable on a free tier — one call instead of one per symbol.
+   */
+  bulkQuote: boolean;
+  bulkBars: boolean;
 }
 
 export type CapabilityName = keyof AdapterCapabilities;
 
-/** Handle on an open stream, so the ingestion service can tear it down. */
+/**
+ * Handle on an open stream.
+ *
+ * The subscription set is mutable because the universe is: symbols are
+ * discovered and demoted continuously, and tearing the socket down to change
+ * who is on it would drop ticks for every other symbol in the process.
+ */
 export interface StreamHandle {
   close(): Promise<void>;
+  /** Idempotent — subscribing to an already-live symbol is a no-op. */
+  subscribe(symbols: readonly string[]): Promise<void>;
+  unsubscribe(symbols: readonly string[]): Promise<void>;
+  /** What the socket is currently subscribed to. */
+  subscribed(): readonly string[];
 }
 
 /**
@@ -66,6 +92,42 @@ export interface MarketDataAdapter {
     symbols: string[],
     handlers: StreamHandlers,
   ): Promise<StreamHandle>;
+
+  /**
+   * Today's biggest gainers and losers. Only when `capabilities.screener`.
+   */
+  getMovers?(): Promise<ScreenerCandidate[]>;
+
+  /** Today's highest-volume symbols. Only when `capabilities.screener`. */
+  getMostActive?(): Promise<ScreenerCandidate[]>;
+
+  /**
+   * How each sector moved market-wide. Only when
+   * `capabilities.sectorPerformance`.
+   *
+   * @param date `YYYY-MM-DD`; defaults to the most recent session.
+   */
+  getSectorPerformance?(date?: string): Promise<SectorPerformance[]>;
+
+  /** Classification and size. Only when `capabilities.profile`. */
+  getProfiles?(symbols: readonly string[]): Promise<CompanyProfile[]>;
+
+  /**
+   * Quotes for many symbols in one request. Symbols the provider has no data
+   * for are omitted rather than returned empty, so the result may be shorter
+   * than the input. Only when `capabilities.bulkQuote`.
+   */
+  getSnapshots?(symbols: readonly string[]): Promise<Quote[]>;
+
+  /**
+   * Bars for many symbols in one request, keyed by symbol, each oldest first.
+   * Only when `capabilities.bulkBars`.
+   */
+  getBarsBulk?(
+    symbols: readonly string[],
+    interval: BarInterval,
+    limit: number,
+  ): Promise<Map<string, Bar[]>>;
 }
 
 /** Thrown when a capability is invoked on an adapter that does not have it. */

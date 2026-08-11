@@ -2,12 +2,14 @@ import { Global, Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { envSchema } from './env.schema';
 import { DatabaseConfigProvider } from './database.config';
+import { DiscoveryConfigProvider } from './discovery.config';
 import { IngestionConfigProvider } from './ingestion.config';
 import { MarketDataConfigProvider } from './market-data.config';
 import { RecommendationConfigProvider } from './recommendation.config';
 import { RedisConfigProvider } from './redis.config';
 import { SystemConfigProvider } from './system.config';
 import { TelegramConfigProvider } from './telegram.config';
+import { UniverseConfigProvider } from './universe.config';
 
 const configProviders = [
   DatabaseConfigProvider,
@@ -17,6 +19,8 @@ const configProviders = [
   MarketDataConfigProvider,
   IngestionConfigProvider,
   RecommendationConfigProvider,
+  UniverseConfigProvider,
+  DiscoveryConfigProvider,
 ];
 
 @Global()

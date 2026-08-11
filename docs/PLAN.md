@@ -117,6 +117,23 @@ indicators) to rate how bullish/bearish a stock currently looks.
 - REST sources: polled via a scheduler (cron-style), interval tuned per
   provider's rate limit.
 - Live sources: dedicated WebSocket handler per feed.
+- **The `ticker` table is the universe; `WATCHLIST` is only its seed.**
+  `UniverseService` is the single source of truth for which symbols are
+  ingested, and it reassigns every symbol a tier on a timer: `stream` (live
+  socket, capped by `STREAM_MAX_SYMBOLS`), `poll` (bulk REST snapshots, capped
+  by `POLL_MAX_SYMBOLS`) or `dormant`. Watchlist symbols are pinned to stream
+  slots and never demoted; discovered candidates compete for what is left,
+  ranked by sector-relative score and bounded by a per-sector quota so one hot
+  industry cannot take the whole pool. The socket's subscription set is
+  reconciled by diffing against the universe, never by reconnecting.
+- **Discovery runs three scans into one funnel**: a 15-minute intraday pass over
+  movers and most-actives, a daily premarket fundamental screen run once per
+  sector, and the broad-market news scan. Candidates that clear the liquidity
+  floors and move meaningfully more than their own sector's median are written
+  to `ticker` with `origin='discovered'`, and their 1-minute history is
+  backfilled in bulk before any rule runs — without that, a fresh candidate has
+  no Redis window and every price indicator is blind to it. See
+  [`algorithms/discovery-screening.md`](./algorithms/discovery-screening.md).
 - The WebSocket tick handler is the hot path: normalize the tick, write to Redis
   (rolling window + latest value + trim old entries), then evaluate rules — no
   Postgres writes and no network calls on this path.

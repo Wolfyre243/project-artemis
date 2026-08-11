@@ -275,6 +275,8 @@ export class DigestProcessor
       .select({
         symbol: recommendationTable.symbol,
         mentionCount: recommendationTable.mentionCount,
+        kind: recommendationTable.kind,
+        percentChange: recommendationTable.percentChange,
       })
       .from(recommendationTable)
       .where(gte(recommendationTable.createdAt, since.toISOString()))

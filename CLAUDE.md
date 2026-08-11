@@ -9,11 +9,12 @@ Project Artemis is a trading assistant that ingests market data (prices, volume,
 news), evaluates deterministic rules against it, and sends Telegram alerts. A
 later phase adds an isolated LangChain/RAG summarization layer and a scoring
 system. **Phase 1 of `docs/PLAN.md` is implemented**: ingestion (Finnhub
-WebSocket + REST polling fallback, Twelve Data quotes/bars), Redis rolling
-state, the deterministic rule engine, the cooldown gate, durable `signal` rows,
-BullMQ-dispatched Telegram alerts, broad-market news scanning with buy
-recommendations, and two Telegram digests (5-minute and hourly). Phases 2 and 3
-(AI/RAG, decision engine) are not started.
+WebSocket + REST polling fallback, Alpaca bulk snapshots/bars, FMP sector
+screening, Twelve Data quotes/bars), a dynamic tracked universe with market-wide
+discovery, Redis rolling state, the deterministic rule engine, the cooldown
+gate, durable `signal` rows, BullMQ-dispatched Telegram alerts, broad-market
+news scanning with buy recommendations, and two Telegram digests (5-minute and
+hourly). Phases 2 and 3 (AI/RAG, decision engine) are not started.
 
 Two docs carry the design intent and should be read before adding features:
 
@@ -72,10 +73,11 @@ must run compiled (`node dist/main.js`), not through `tsx`.
 - `server/` — NestJS app, the only real code today. Feature modules:
   `market-data/` (adapters + registry), `state/` (Redis rolling windows),
   `rules/` (indicators + evaluators + engine), `ingestion/` (stream, quote
-  poller, bar writer), `signals/` (cooldown gate, persistence, scoring), `news/`
-  (poller, symbol extraction, recommendations), `notifications/` (Telegram,
-  alert and digest workers), `queue/` (BullMQ wiring), `market/` (session
-  clock).
+  poller, bar writer), `universe/` (which symbols are tracked, and at what
+  tier), `discovery/` (market-wide scans, sector stats, bar backfill),
+  `signals/` (cooldown gate, persistence, scoring), `news/` (poller, symbol
+  extraction, recommendations), `notifications/` (Telegram, alert and digest
+  workers), `queue/` (BullMQ wiring), `market/` (session clock).
 - `packages/shared/` — `@artemis/shared`, Zod schemas + inferred types shared
   across packages: `Tick`, `Quote`, `Bar`, `NewsArticle`, `Signal`. Emits
   CommonJS so the CommonJS server can require it; run its `build` before
@@ -142,8 +144,23 @@ Schema rules:
 
 ## Current state
 
-Phase 1 is complete and verified against live providers. Worth knowing:
+Phase 1 is complete and verified against live providers, and the ingestion
+universe is now dynamic rather than watchlist-bound. Worth knowing:
 
+- **The `ticker` table is the universe; `WATCHLIST` is only its seed.**
+  `UniverseService` (`server/src/universe/`) is the single source of truth for
+  what gets ingested — nothing in the ingestion path reads
+  `SystemConfigProvider.watchlist` any more. It reconciles the env var into
+  `ticker` at boot, then reassigns every symbol a tier every 60s via the pure
+  `universe.allocator.ts`: `stream` (capped by `STREAM_MAX_SYMBOLS`, default
+  50), `poll` (bulk snapshots, `POLL_MAX_SYMBOLS`, default 150), or `dormant`.
+  Watchlist symbols are pinned to stream and never demoted.
+- **Discovery is deterministic and sector-quota'd.** Three scans feed one funnel
+  — intraday movers/most-actives (15m), a daily per-sector FMP screen, and the
+  existing news scan. Admitted candidates get their 1m history backfilled in
+  bulk _before_ rules run; without that a discovered symbol has no Redis window
+  and every price indicator is blind to it. See
+  `docs/algorithms/discovery-screening.md`.
 - **Rules live in the database.** `rule` rows carry `type`, `params` (jsonb),
   `tier` and `cooldownSeconds`; `server/src/rules/rule.registry.ts` maps each
   `rule_type` to an evaluator and is a total `Record`, so adding an enum value
@@ -155,6 +172,10 @@ Phase 1 is complete and verified against live providers. Worth knowing:
   `MarketStateService.claimCooldown` — not GET-then-SET.
 - **The hot path touches Redis only.** Bar persistence runs on its own cron; the
   tick handler never writes to Postgres or makes a network call.
+- **Signals are always persisted; only alerts are gated.** `SignalService`
+  rescores before deciding, and a `origin='discovered'` ticker alerts only once
+  its score clears `DISCOVERY_ALERT_SCORE_THRESHOLD` (default 70). Watchlist
+  tickers always alert. Suppressed signals still appear in the digests.
 - **Price rules are session-gated** (regular session only) unless
   `EVALUATE_OUTSIDE_REGULAR_SESSION=true`. News rules always run.
 - `ai`-tier signals currently fall back to the template alert: the `ai-digest`

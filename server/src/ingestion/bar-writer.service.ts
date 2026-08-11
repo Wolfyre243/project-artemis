@@ -1,10 +1,10 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { barSchema, type Bar } from '@artemis/shared';
-import { SystemConfigProvider } from '@/config/system.config';
 import { DATABASE_CLIENT_TOKEN, type DatabaseClient } from '@/db/db.module';
 import { bar as barTable } from '@/db/schema';
 import { MarketStateService } from '@/state/market-state.service';
+import { UniverseService } from '@/universe/universe.service';
 
 const MINUTE_MS = 60_000;
 
@@ -21,7 +21,7 @@ export class BarWriterService {
   constructor(
     @Inject(DATABASE_CLIENT_TOKEN) private readonly db: DatabaseClient,
     private readonly state: MarketStateService,
-    private readonly system: SystemConfigProvider,
+    private readonly universe: UniverseService,
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
@@ -29,7 +29,10 @@ export class BarWriterService {
     // Bar for the minute that has just ended, not the one in progress.
     const openTime = Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS - MINUTE_MS;
 
-    for (const symbol of this.system.watchlist) {
+    // Every symbol receiving price data, not just the watchlist — a discovered
+    // candidate needs bar history for RSI and the moving averages as much as a
+    // pinned one does.
+    for (const symbol of this.universe.allSymbols()) {
       try {
         await this.closeBar(symbol, openTime);
       } catch (error) {
