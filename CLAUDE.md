@@ -14,7 +14,10 @@ screening, Twelve Data quotes/bars), a dynamic tracked universe with market-wide
 discovery, Redis rolling state, the deterministic rule engine, the cooldown
 gate, durable `signal` rows, BullMQ-dispatched Telegram alerts, broad-market
 news scanning with buy recommendations, and two Telegram digests (5-minute and
-hourly). Phases 2 and 3 (AI/RAG, decision engine) are not started.
+hourly). **Phase 2 of `docs/PLAN.md` is implemented**: a LangChain/OpenAI layer
+in `server/src/ai/` covering batched article intelligence, AI ticker admission,
+theme-momentum detection, half-hourly re-rating, and the RAG digest worker on
+the `ai-digest` queue. Phase 3 (decision engine) is not started.
 
 Two docs carry the design intent and should be read before adding features:
 
@@ -29,6 +32,13 @@ Two docs carry the design intent and should be read before adding features:
 Architectural invariant from the plan: **AI explains, deterministic rules
 decide.** The decision engine reads structured `signal` rows only and must never
 consume AI-generated text.
+
+**One deliberate exception, recorded in `docs/PLAN.md` Phase 2:** the AI layer
+may admit a ticker to the universe on its own reading at ≥
+`AI_ADMISSION_CONFIDENCE` (default 0.60) and may revise its own rating. Read the
+three containments in that section before changing anything in `server/src/ai/`
+— a hallucinated symbol cannot be admitted, `ticker.score` stays deterministic,
+and only numbers cross into the rule engine.
 
 ## Commands
 
@@ -77,7 +87,9 @@ must run compiled (`node dist/main.js`), not through `tsx`.
   tier), `discovery/` (market-wide scans, sector stats, bar backfill),
   `signals/` (cooldown gate, persistence, scoring), `news/` (poller, symbol
   extraction, recommendations), `notifications/` (Telegram, alert and digest
-  workers), `queue/` (BullMQ wiring), `market/` (session clock).
+  workers), `queue/` (BullMQ wiring), `market/` (session clock), `ai/`
+  (LangChain chains, article intelligence, admission, themes, re-rating, RAG
+  digest worker).
 - `packages/shared/` — `@artemis/shared`, Zod schemas + inferred types shared
   across packages: `Tick`, `Quote`, `Bar`, `NewsArticle`, `Signal`. Emits
   CommonJS so the CommonJS server can require it; run its `build` before
@@ -115,8 +127,18 @@ is hard-wrapped at 80 too). Run `format` rather than hand-wrapping.
 
 ## Database
 
-Drizzle ORM `1.0.0-rc.4` over PostgreSQL. Note this is the RC line — relations
-use the new `defineRelations(schema, (r) => ...)` API in
+Drizzle ORM `1.0.0-rc.4` over PostgreSQL with **pgvector**
+(`docker-compose.yaml` uses `pgvector/pgvector:pg16`, which is `postgres:16`
+plus the extension, so an existing data volume carries over). `event.embedding`
+is `vector('embedding', { dimensions: 1536 })` with an HNSW index over
+`vector_cosine_ops`; `drizzle-kit` never emits `CREATE EXTENSION`, so the
+extension lives in the hand-written `20260813092712_enable_pgvector` migration
+that is ordered ahead of the table migration. The two images are built on
+different Debian bases, so a volume created under `postgres:16` logs a
+`collation version mismatch` warning on every connection after the swap; it is
+cosmetic, and one `ALTER DATABASE artemis REFRESH COLLATION VERSION;` clears it.
+Note this is the RC line —
+relations use the new `defineRelations(schema, (r) => ...)` API in
 `server/src/db/relations.ts`, kept in a separate file from the tables and passed
 into `drizzle({ connection, relations })`. Do not use the legacy `relations()`
 helper.
@@ -178,13 +200,44 @@ universe is now dynamic rather than watchlist-bound. Worth knowing:
   tickers always alert. Suppressed signals still appear in the digests.
 - **Price rules are session-gated** (regular session only) unless
   `EVALUATE_OUTSIDE_REGULAR_SESSION=true`. News rules always run.
-- `ai`-tier signals currently fall back to the template alert: the `ai-digest`
-  queue is registered but has no worker until Phase 2, and a queue with no
-  consumer would just leak.
+- **The AI layer is off by default and inert when off.** `AI_ENABLED=false` (the
+  default) or a blank `OPENAI_API_KEY` means `AiConfigProvider.enabled` is
+  false: no jobs are enqueued, no scheduler is registered, and `ai`-tier signals
+  take the template path — Phase 1 behaviour exactly, the way
+  `DISCOVERY_ENABLED=false` restores pre-discovery behaviour.
+- **The digest worker never drops an alert.** Any failure in `AiDigestProcessor`
+  — bad key, timeout, exhausted budget, malformed response — enqueues
+  `TEMPLATE_ALERT_JOB` for the same signal. `ai`-tier jobs are queued with
+  `attempts: 1`, overriding the global `attempts: 3`, because retrying an LLM
+  twice more only spends money to reach the same fallback.
+- **Every LLM call goes through `AiBudgetService.spend`.** It reserves an
+  estimate in `budget:openai:tokens:YYYY-MM-DD` before the call and reconciles
+  the real usage after, mirroring the FMP daily-request budget and for the same
+  reason: a restart loop is when a budget is most easily burned.
+- **`ticker.score` and `ticker.ai_score` are separate columns on purpose.**
+  `SignalService.rescore` rewrites `score` on every signal, so an AI write there
+  would be clobbered within minutes and would feed model output into the
+  deterministic scorer. Their divergence is what triggers a re-rate.
+- **All Telegram output goes through `ALERTS_QUEUE`.** `AlertProcessor` switches
+  on `job.name` and handles `AI_MESSAGE_JOB` (pre-rendered MarkdownV2) alongside
+  `TEMPLATE_ALERT_JOB`, because its `limiter` is the only thing keeping the bot
+  under Telegram's per-chat ceiling and a second limiter would let two writers
+  jointly exceed it.
+- **AI cost control is deterministic pre-filtering, not prompt tuning.**
+  `readingRejection` drops stubs, syndicated rewrites (normalised-headline
+  fingerprint in Redis) and articles with nothing to read, all for free, before
+  anything is batched. Theme detection is entirely free; the model is only asked
+  to describe a breakout already found by `computeThemeMomentum`.
 - `server/data/ticker-universe.json` is generated, gitignored data (~28k
   symbols). Without it, symbol extraction degrades to cashtags only.
 - Tests are colocated `*.spec.ts` and cover the pure logic — indicators, market
-  clock, alert formatting, scoring, symbol extraction. Services with I/O are
-  currently verified by running the stack, not by unit tests.
+  clock, alert formatting, scoring, symbol extraction, and the AI layer's pure
+  halves (reading filter, intel validator, event text, theme momentum, re-rate
+  trigger, AI formatters). Services with I/O are currently verified by running
+  the stack, not by unit tests. **There is no mocking infrastructure at all** —
+  no `jest.mock`, no `Test.createTestingModule` — so anything worth testing is
+  extracted into a pure function and the LLM stays out of the suite entirely.
+  Keep it that way. `jest.moduleNameMapper` resolves `@/*` so specs can import
+  across directories.
 - `test:e2e` still points at `test/jest-e2e.json`, which does not exist.
 - `client/` is still unimplemented.

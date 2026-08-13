@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AppConfigModule } from '@/config/config.module';
 import { DatabaseModule } from '@/db/db.module';
 import { MarketDataModule } from '@/market-data/market-data.module';
+import { QueueModule } from '@/queue/queue.module';
 import { RulesModule } from '@/rules/rules.module';
 import { SignalsModule } from '@/signals/signals.module';
 import { StateModule } from '@/state/state.module';
@@ -16,6 +17,7 @@ import { TickerUniverseService } from './ticker-universe.service';
     AppConfigModule,
     DatabaseModule,
     MarketDataModule,
+    QueueModule,
     RulesModule,
     SignalsModule,
     StateModule,
@@ -27,6 +29,6 @@ import { TickerUniverseService } from './ticker-universe.service';
     RecommendationService,
     NewsPollerService,
   ],
-  exports: [NewsService, RecommendationService],
+  exports: [NewsService, RecommendationService, TickerUniverseService],
 })
 export class NewsModule {}

@@ -16,6 +16,8 @@ const ARTICLE_DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /** An article that made it through dedup, with its resolved symbols. */
 export interface IngestedArticle {
+  /** The `news` row id, so downstream consumers can reference it durably. */
+  newsId: string;
   article: NewsArticle;
   symbols: string[];
 }
@@ -67,7 +69,7 @@ export class NewsService {
         const newsId = await this.persist(article, symbols, trackedSymbols);
         if (!newsId) continue;
 
-        persisted.push({ article, symbols });
+        persisted.push({ newsId, article, symbols });
 
         for (const symbol of symbols) {
           await this.state.recordMention(

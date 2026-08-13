@@ -1,6 +1,7 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { envSchema } from './env.schema';
+import { AiConfigProvider } from './ai.config';
 import { DatabaseConfigProvider } from './database.config';
 import { DiscoveryConfigProvider } from './discovery.config';
 import { IngestionConfigProvider } from './ingestion.config';
@@ -21,6 +22,7 @@ const configProviders = [
   RecommendationConfigProvider,
   UniverseConfigProvider,
   DiscoveryConfigProvider,
+  AiConfigProvider,
 ];
 
 @Global()

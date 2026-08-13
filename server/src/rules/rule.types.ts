@@ -29,6 +29,15 @@ export interface RuleContext {
   /** Off-watchlist mentions counted over the broad-scan window. */
   mentionCount: number;
   latestPrice: number | null;
+  /**
+   * The AI layer's current 0-100 read, or null when it has none.
+   *
+   * A number rather than text, on purpose: this is the only route by which model
+   * output reaches a rule, and a numeric channel keeps `signal.metrics` as
+   * auditable as every other rule's. Null whenever the AI layer is off, which is
+   * why the evaluator that reads it does not fire in that configuration.
+   */
+  aiConviction: number | null;
 }
 
 /** What an evaluator returns when its condition is met. */

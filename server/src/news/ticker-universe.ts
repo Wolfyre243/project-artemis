@@ -87,11 +87,17 @@ const MAJOR_EXCHANGES = new Set([
 ]);
 
 /**
+ * Whether an entry is listed on a venue Artemis is willing to act on.
+ *
  * Entries with no exchange are allowed through, so a hand-written universe file
  * without MIC codes still works.
  */
-function isNameMatchable(entry: UniverseEntry): boolean {
+export function isMajorListing(entry: UniverseEntry): boolean {
   return !entry.exchange || MAJOR_EXCHANGES.has(entry.exchange);
+}
+
+function isNameMatchable(entry: UniverseEntry): boolean {
+  return isMajorListing(entry);
 }
 
 /**

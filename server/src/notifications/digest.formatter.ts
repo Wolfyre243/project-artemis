@@ -33,7 +33,7 @@ export interface DigestRecommendation {
 
 /** Mirrors the `recommendation_kind` pgEnum. */
 export type RecommendationKind =
-  'news_mention' | 'mover' | 'most_active' | 'sector_screen';
+  'news_mention' | 'mover' | 'most_active' | 'sector_screen' | 'ai_news';
 
 /** How each discovery door reads in a digest line. */
 const KIND_LABEL: Record<RecommendationKind, string> = {
@@ -41,6 +41,7 @@ const KIND_LABEL: Record<RecommendationKind, string> = {
   mover: 'mover',
   most_active: 'volume',
   sector_screen: 'sector screen',
+  ai_news: 'AI read',
 };
 
 export interface PriceMove {

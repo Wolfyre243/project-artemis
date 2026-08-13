@@ -30,6 +30,11 @@ const RULE_WEIGHTS: Record<RuleType, number> = {
   volume_ratio: 0.5,
   headline_spike: 0.4,
   mention_spike: 0.3,
+  // Lowest of the lot, deliberately. This is the only rule whose input
+  // originates with a language model, and the deterministic score is what the
+  // alert gate and the decision engine read — so an AI conviction may nudge the
+  // number but must never be able to carry it on its own.
+  ai_conviction: 0.3,
 };
 
 /**

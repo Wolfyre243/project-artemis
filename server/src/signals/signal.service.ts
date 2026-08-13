@@ -9,16 +9,20 @@ import {
   signal as signalTable,
   ticker as tickerTable,
 } from '@/db/schema';
+import { AiConfigProvider } from '@/config/ai.config';
 import { DiscoveryConfigProvider } from '@/config/discovery.config';
 import { SectorService } from '@/discovery/sector.service';
 import { sectorRelativeScore } from '@/discovery/discovery.filter';
 import { computeScore, toBuyRating } from './scoring';
 import {
+  AI_DIGEST_JOB,
+  AI_DIGEST_QUEUE,
   ALERTS_QUEUE,
   TEMPLATE_ALERT_JOB,
+  type AiDigestJob,
   type TemplateAlertJob,
 } from '@/queue/queue.constants';
-import type { TriggeredRule } from '@/rules/rule.types';
+import type { RuleDefinition, TriggeredRule } from '@/rules/rule.types';
 import { MarketStateService } from '@/state/market-state.service';
 
 export type SignalRow = typeof signalTable.$inferSelect;
@@ -49,7 +53,9 @@ export class SignalService {
     private readonly state: MarketStateService,
     private readonly sectors: SectorService,
     private readonly discovery: DiscoveryConfigProvider,
+    private readonly ai: AiConfigProvider,
     @InjectQueue(ALERTS_QUEUE) private readonly alerts: Queue<TemplateAlertJob>,
+    @InjectQueue(AI_DIGEST_QUEUE) private readonly aiDigest: Queue<AiDigestJob>,
   ) {}
 
   /** Puts a batch of triggers through the gate, in order. */
@@ -120,20 +126,46 @@ export class SignalService {
     const score = await this.rescore(symbol, now);
 
     if (await this.shouldAlert(symbol, score)) {
-      // `ai`-tier rules route here too: the Phase 2 digest worker does not
-      // exist yet, and dropping the alert would be worse than sending the
-      // template.
-      await this.alerts.add(
-        TEMPLATE_ALERT_JOB,
-        { signalId: row.id },
-        { jobId: row.id },
-      );
+      await this.dispatchAlert(rule.tier, row.id);
     }
 
     this.logger.log(
       `SIGNAL ${symbol} "${rule.name}" ${result.direction} (${sourcePath})`,
     );
     return row;
+  }
+
+  /**
+   * Routes an alert to the worker its rule tier calls for.
+   *
+   * `ai`-tier rules go to the RAG digest worker when the AI layer is switched on,
+   * and to the template otherwise — so `AI_ENABLED=false`, or an absent API key,
+   * restores the Phase 1 behaviour exactly rather than queueing work nothing
+   * consumes.
+   *
+   * `attempts: 1` deliberately overrides the global `attempts: 3`
+   * (`queue.module.ts`). The digest worker already falls back to the template on
+   * any failure, so retrying the LLM twice more only spends money to reach the
+   * same fallback later.
+   */
+  private async dispatchAlert(
+    tier: RuleDefinition['tier'],
+    signalId: string,
+  ): Promise<void> {
+    if (tier === 'ai' && this.ai.enabled) {
+      await this.aiDigest.add(
+        AI_DIGEST_JOB,
+        { signalId },
+        { jobId: signalId, attempts: 1 },
+      );
+      return;
+    }
+
+    await this.alerts.add(
+      TEMPLATE_ALERT_JOB,
+      { signalId },
+      { jobId: signalId },
+    );
   }
 
   /**

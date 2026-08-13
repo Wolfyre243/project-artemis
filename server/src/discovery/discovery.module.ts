@@ -26,5 +26,8 @@ import { SectorModule } from './sector.module';
     UniverseModule,
   ],
   providers: [ProfileService, BackfillService, DiscoveryService],
+  // The AI layer admits tickers of its own and needs the same bar backfill the
+  // deterministic funnel runs before rules are evaluated.
+  exports: [BackfillService],
 })
 export class DiscoveryModule {}

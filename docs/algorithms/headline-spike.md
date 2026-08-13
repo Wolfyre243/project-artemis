@@ -40,8 +40,10 @@ to the longest configured lookback.
 
 - **Syndication inflates counts.** One wire story republished by eight outlets
   looks like eight headlines. Deduplication is by provider article id, which
-  does not catch this. A content hash or near-duplicate check on the headline
-  text would; Artemis does not do it yet.
+  does not catch this. A normalised-headline fingerprint now exists
+  (`server/src/ai/article-intel.filter.ts`) but it gates only what the AI layer
+  reads — the headline _count_ this rule fires on is still per article id, so
+  the inflation remains.
 - **Scheduled events masquerade as surprises.** Earnings days reliably produce
   headline clusters that carry no new information beyond "it is earnings day".
 - **Sentiment coverage is patchy.** Finnhub's free news endpoints ship no

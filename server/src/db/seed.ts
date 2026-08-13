@@ -85,6 +85,23 @@ const defaultRules = [
     tier: 'template' as const,
     cooldownSeconds: 3600,
   },
+  {
+    // The only rule whose input comes from a model, and the only seeded rule on
+    // the `ai` tier — so this is what exercises the RAG digest worker. It reads
+    // a number the AI layer publishes to Redis, never text, and it simply never
+    // fires when AI_ENABLED=false because there is no number to read.
+    //
+    // The thresholds are wide: a conviction has to be near an extreme before it
+    // is worth a signal, since a mid-range reading is exactly the case where the
+    // model has no strong view.
+    name: 'AI conviction extreme',
+    type: 'ai_conviction' as const,
+    params: { bullishThreshold: 80, bearishThreshold: 20 },
+    tier: 'ai' as const,
+    // Long, because a conviction changes on the half-hourly re-rate at most and
+    // re-alerting on an unchanged view would be pure noise.
+    cooldownSeconds: 21600,
+  },
 ];
 
 async function seed() {

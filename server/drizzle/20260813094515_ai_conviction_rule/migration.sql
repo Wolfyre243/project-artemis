@@ -1,0 +1,1 @@
+ALTER TYPE "rule_type" ADD VALUE 'ai_conviction';

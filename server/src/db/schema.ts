@@ -16,6 +16,7 @@ import {
   timestamp,
   uuid,
   varchar,
+  vector,
 } from 'drizzle-orm/pg-core';
 import { timestamps } from './column.helpers';
 
@@ -32,12 +33,14 @@ export const ruleTypeEnum = pgEnum('rule_type', [
   'headline_spike',
   'news_sentiment',
   'mention_spike',
+  'ai_conviction',
 ]);
 
 /**
  * Which notification path a triggered rule takes. `template` renders a
- * deterministic message; `ai` is reserved for the Phase 2 RAG digest worker and
- * falls back to `template` until that worker exists.
+ * deterministic message; `ai` routes to the RAG digest worker, which falls back
+ * to `template` whenever the AI layer is disabled or its call fails — so an `ai`
+ * rule always produces an alert, just a plainer one.
  */
 export const ruleTierEnum = pgEnum('rule_tier', ['template', 'ai']);
 
@@ -81,8 +84,10 @@ export const tickerIngestTierEnum = pgEnum('ticker_ingest_tier', [
 
 /**
  * Which scanner surfaced a ticker. Mirrors the shared `MarketDataSource`
- * values plus `news`, because the broad-market news scan is a discovery door
- * in its own right rather than a provider.
+ * values plus `news` and `ai`, because the broad-market news scan and the
+ * Phase 2 article-intelligence pass are each a discovery door in their own
+ * right rather than a provider. Deliberately wider than `MarketDataSource`,
+ * so do not assume the two enums can be cast to one another.
  */
 export const discoverySourceEnum = pgEnum('discovery_source', [
   'finnhub',
@@ -90,6 +95,7 @@ export const discoverySourceEnum = pgEnum('discovery_source', [
   'fmp',
   'alpaca',
   'news',
+  'ai',
 ]);
 
 /** Coarse rating derived from `ticker.score`. */
@@ -114,6 +120,53 @@ export const recommendationKindEnum = pgEnum('recommendation_kind', [
   'mover',
   'most_active',
   'sector_screen',
+  'ai_news',
+]);
+
+/**
+ * What produced an `event` row. Every value is AI output, which is why the
+ * decision engine never reads that table (`docs/PLAN.md` §4.5).
+ *
+ * - `signal_digest` — the RAG digest written for one triggered signal.
+ * - `article_intel` — the reasoning behind an AI-admitted ticker.
+ * - `theme_scan` — the description of a theme whose momentum was detected.
+ * - `rerate` — the thesis behind a revised `ticker.ai_score`.
+ */
+export const aiEventKindEnum = pgEnum('ai_event_kind', [
+  'signal_digest',
+  'article_intel',
+  'theme_scan',
+  'rerate',
+]);
+
+/**
+ * The kind of catalyst an article describes. A closed taxonomy rather than a
+ * free-text label on purpose: the re-rating trigger keys off specific values,
+ * and a model inventing a new catalyst name every week would silently stop
+ * matching.
+ */
+export const catalystKindEnum = pgEnum('catalyst_kind', [
+  'earnings',
+  'guidance',
+  'mna',
+  'regulatory',
+  'product',
+  'contract',
+  'analyst',
+  'macro',
+  'legal',
+  'other',
+]);
+
+/**
+ * How directly an article concerns a symbol. `primary` symbols are the ones
+ * the article is *about* and the only ones eligible for admission; `peer`
+ * symbols are read-through mentions (a supplier, a competitor) that inform
+ * theme aggregation but never admit anything on their own.
+ */
+export const intelSymbolRoleEnum = pgEnum('intel_symbol_role', [
+  'primary',
+  'peer',
 ]);
 
 /**
@@ -196,6 +249,21 @@ export const ticker = pgTable('ticker', {
   sectorRelativeScore: real('sector_relative_score'),
   buyRating: buyRatingEnum('buy_rating'),
   lastEvaluatedAt: timestamp('last_evaluated_at', { withTimezone: true }),
+  /**
+   * The AI layer's own 0-100 read, kept strictly separate from `score` above.
+   *
+   * `SignalService.rescore` rewrites `score` on every signal from structured
+   * `signal` rows alone, so an AI write to that column would be clobbered
+   * within minutes *and* would feed model output back into the deterministic
+   * scorer's input. Two columns means the deterministic number stays
+   * deterministic and the two readings can be compared — which is exactly what
+   * triggers a re-rate when they diverge.
+   */
+  aiScore: real('ai_score'),
+  aiRating: buyRatingEnum('ai_rating'),
+  /** The model's own confidence in `ai_score`, 0-1. */
+  aiConfidence: real('ai_confidence'),
+  aiRatedAt: timestamp('ai_rated_at', { withTimezone: true }),
   /** Which scanner surfaced this ticker; null for the seeded watchlist. */
   discoverySource: discoverySourceEnum('discovery_source'),
   discoveredAt: timestamp('discovered_at', { withTimezone: true }),
@@ -384,6 +452,218 @@ export const recommendation = pgTable(
     index('recommendation_symbol_created_at_idx').on(
       table.symbol,
       table.createdAt.desc(),
+    ),
+  ],
+);
+
+/**
+ * Everything the AI layer has ever written, with the embedding that makes it
+ * retrievable (`docs/PLAN.md` §4.6).
+ *
+ * This is the long-term memory half of the RAG loop: a digest written today is
+ * retrieved as context for a similar event next month, which is what "the
+ * system gets smarter over time" means concretely.
+ *
+ * **The decision engine must never read this table.** It is the code-level
+ * boundary for "AI explains, deterministic rules decide" — every row here is
+ * model-generated prose, and the only durable input a decision is allowed to
+ * take is a structured `signal` row.
+ */
+export const event = pgTable(
+  'event',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    /** Null for market-wide events, e.g. a theme scan spanning many symbols. */
+    symbol: varchar('symbol', { length: 10 }).references(
+      (): AnyPgColumn => ticker.symbol,
+      { onDelete: 'cascade', onUpdate: 'cascade' },
+    ),
+    kind: aiEventKindEnum('kind').notNull(),
+    /** The generated text, exactly as it was sent. */
+    summary: text('summary').notNull(),
+    /**
+     * 1536 dimensions is `text-embedding-3-small`. Hardcoded rather than
+     * configurable: the column type cannot change without a migration, so an
+     * env var promising otherwise would be a lie.
+     */
+    embedding: vector('embedding', { dimensions: 1536 }),
+    model: varchar('model', { length: 64 }).notNull(),
+    promptTokens: integer('prompt_tokens'),
+    completionTokens: integer('completion_tokens'),
+    /** The signal this digest explains; null for the non-signal event kinds. */
+    signalId: uuid('signal_id').references((): AnyPgColumn => signal.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    /** When the described event happened, not when the row was written. */
+    occurredAt: timestamp('occurred_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    ...timestamps,
+  },
+  (table) => [
+    index('event_symbol_occurred_at_idx').on(
+      table.symbol,
+      table.occurredAt.desc(),
+    ),
+    // HNSW over cosine distance: retrieval is always "most similar past event",
+    // never an exact match, and the corpus grows without bound.
+    index('event_embedding_idx').using(
+      'hnsw',
+      table.embedding.op('vector_cosine_ops'),
+    ),
+  ],
+);
+
+/**
+ * One model reading of one article: what happened, to whom, and whether it
+ * points forward.
+ *
+ * `news.sentiment_score` (the provider's) is deliberately untouched and remains
+ * the only input to the `news_sentiment` rule, per `docs/PLAN.md` §5. The
+ * `sentiment` column here is the model's own and feeds theme aggregation and
+ * admission only — never a rule.
+ */
+export const articleIntel = pgTable(
+  'article_intel',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    /**
+     * Unique: one reading per article, ever. Re-polling an article that has
+     * already been read must not spend a second call on it.
+     */
+    newsId: uuid('news_id')
+      .notNull()
+      .unique()
+      .references((): AnyPgColumn => news.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    catalyst: catalystKindEnum('catalyst').notNull(),
+    /** The model's own reading, -1 to 1. Not the provider's score. */
+    sentiment: real('sentiment').notNull(),
+    /** Whether the article implies something about the future, not just the past. */
+    forwardLooking: boolean('forward_looking').notNull(),
+    /** How far out the implication runs; null when the model would be guessing. */
+    horizonDays: integer('horizon_days'),
+    /** 0-1: how much this adds over what the feed already said. */
+    novelty: real('novelty').notNull(),
+    confidence: real('confidence').notNull(),
+    /** Short justification, for audit and for the admission message. */
+    rationale: text('rationale').notNull(),
+    model: varchar('model', { length: 64 }).notNull(),
+    ...timestamps,
+  },
+  (table) => [index('article_intel_created_at_idx').on(table.createdAt.desc())],
+);
+
+/**
+ * Which symbols an article concerns. A junction rather than an array column,
+ * per the normalisation rule, and deliberately **without** a foreign key to
+ * `ticker`: the entire point of this table is symbols that are not tracked yet,
+ * and a constraint would reject exactly the rows worth keeping.
+ */
+export const articleIntelSymbol = pgTable(
+  'article_intel_symbol',
+  {
+    intelId: uuid('intel_id')
+      .notNull()
+      .references((): AnyPgColumn => articleIntel.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    symbol: varchar('symbol', { length: 10 }).notNull(),
+    role: intelSymbolRoleEnum('role').notNull(),
+    direction: signalDirectionEnum('direction').notNull(),
+    confidence: real('confidence').notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.intelId, table.symbol] }),
+    index('article_intel_symbol_symbol_idx').on(table.symbol),
+  ],
+);
+
+/**
+ * A narrative running through the feed — "data-centre buildout", "GLP-1
+ * supply" — finer than a sector and not fixed in advance.
+ *
+ * The model proposes the label; the slug is derived deterministically from it
+ * so two different phrasings of the same idea collapse to one row. `slug` is
+ * the natural key upserts key on, in the same style as `ticker.symbol` and
+ * `sector.slug`.
+ */
+export const theme = pgTable('theme', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  slug: varchar('slug', { length: 64 }).notNull().unique(),
+  label: varchar('label', { length: 120 }).notNull(),
+  /** The sector this theme mostly sits in; null when it spans several. */
+  sectorId: uuid('sector_id').references((): AnyPgColumn => sector.id, {
+    onDelete: 'set null',
+    onUpdate: 'cascade',
+  }),
+  ...timestamps,
+});
+
+export const articleIntelTheme = pgTable(
+  'article_intel_theme',
+  {
+    intelId: uuid('intel_id')
+      .notNull()
+      .references((): AnyPgColumn => articleIntel.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    themeId: uuid('theme_id')
+      .notNull()
+      .references((): AnyPgColumn => theme.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    /** How central the theme is to this article, 0-1. */
+    strength: real('strength').notNull(),
+    ...timestamps,
+  },
+  (table) => [primaryKey({ columns: [table.intelId, table.themeId] })],
+);
+
+/**
+ * A theme's coverage at one point in time — the `sector_snapshot` pattern
+ * applied to narratives instead of industries.
+ *
+ * Momentum is what matters here, not level: three articles an hour about data
+ * centres is unremarkable if that is the usual rate and notable if the usual
+ * rate is zero. The z-score column is that comparison, and it is null whenever
+ * the baseline is too thin to support one.
+ */
+export const themeSnapshot = pgTable(
+  'theme_snapshot',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    themeId: uuid('theme_id')
+      .notNull()
+      .references((): AnyPgColumn => theme.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    capturedAt: timestamp('captured_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    /** Articles carrying this theme inside the aggregation window. */
+    articleCount: integer('article_count').notNull(),
+    /** How many distinct symbols those articles named. */
+    distinctSymbols: integer('distinct_symbols').notNull(),
+    meanSentiment: doublePrecision('mean_sentiment'),
+    /** Current article rate against the trailing hourly baseline. */
+    momentumZScore: doublePrecision('momentum_z_score'),
+    /** Baseline mentions the z-score rests on; 0 means it has no history. */
+    sampleSize: integer('sample_size').notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    index('theme_snapshot_theme_captured_at_idx').on(
+      table.themeId,
+      table.capturedAt.desc(),
     ),
   ],
 );

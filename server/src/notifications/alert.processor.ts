@@ -10,16 +10,26 @@ import {
   signal as signalTable,
   ticker as tickerTable,
 } from '@/db/schema';
-import { ALERTS_QUEUE, type TemplateAlertJob } from '@/queue/queue.constants';
+import {
+  AI_MESSAGE_JOB,
+  ALERTS_QUEUE,
+  type AiMessageJob,
+  type TemplateAlertJob,
+} from '@/queue/queue.constants';
 import { formatAlert } from './alert.formatter';
 import { TelegramService } from './telegram.service';
 
 /**
- * Renders and sends the deterministic alert for a signal.
+ * Renders and sends the deterministic alert for a signal, and forwards the
+ * pre-rendered messages the AI layer produces.
  *
  * `limiter` keeps the worker under Telegram's per-chat ceiling (roughly 20
  * messages a minute to a group); a market-wide move across the watchlist would
  * otherwise get the bot rate-limited exactly when its output matters most.
+ *
+ * Every outbound message goes through this one worker for that reason. Giving the
+ * AI layer its own limiter would let two writers each stay under the ceiling and
+ * jointly exceed it, which is how a bot gets throttled at the worst moment.
  */
 @Processor(ALERTS_QUEUE, {
   concurrency: 1,
@@ -35,7 +45,17 @@ export class AlertProcessor extends WorkerHost {
     super();
   }
 
-  async process(job: Job<TemplateAlertJob>): Promise<void> {
+  async process(job: Job<TemplateAlertJob | AiMessageJob>): Promise<void> {
+    if (job.name === AI_MESSAGE_JOB) {
+      // Already formatted and escaped by the AI layer; this worker exists only
+      // to serialise it behind the shared rate limiter.
+      await this.telegram.sendMarkdown((job.data as AiMessageJob).text);
+      this.logger.log('AI message sent');
+      return;
+    }
+
+    const { signalId } = job.data as TemplateAlertJob;
+
     const [row] = await this.db
       .select({
         symbol: signalTable.symbol,
@@ -54,13 +74,13 @@ export class AlertProcessor extends WorkerHost {
       .innerJoin(ruleTable, eq(signalTable.ruleId, ruleTable.id))
       .innerJoin(tickerTable, eq(signalTable.symbol, tickerTable.symbol))
       .leftJoin(sectorTable, eq(tickerTable.sectorId, sectorTable.id))
-      .where(eq(signalTable.id, job.data.signalId))
+      .where(eq(signalTable.id, signalId))
       .limit(1);
 
     if (!row) {
       // Nothing to retry against: the signal is gone, so fail permanently
       // rather than burning the retry budget.
-      this.logger.error(`Signal ${job.data.signalId} not found`);
+      this.logger.error(`Signal ${signalId} not found`);
       return;
     }
 

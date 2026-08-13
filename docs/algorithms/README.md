@@ -11,6 +11,11 @@ the indicators should read as a reference, not as a black box.
 Every indicator is a pure function in `server/src/rules/indicators/`, with a
 matching case in `server/src/rules/indicators/indicators.spec.ts`.
 
+The last two entries are the Phase 2 AI layer's deterministic halves. They live
+in `server/src/ai/` rather than `indicators/` because they are not rule inputs,
+but they follow the same discipline: pure functions, colocated specs, and the
+same null contract described below.
+
 | Indicator                                               | Rule types it feeds                    |
 | ------------------------------------------------------- | -------------------------------------- |
 | [pct-move](./pct-move.md)                               | `pct_move`                             |
@@ -24,6 +29,8 @@ matching case in `server/src/rules/indicators/indicators.spec.ts`.
 | [sector-relative-scoring](./sector-relative-scoring.md) | `ticker.sector_relative_score`, quotas |
 | [symbol-extraction](./symbol-extraction.md)             | broad-market buy recommendations       |
 | [discovery-screening](./discovery-screening.md)         | which symbols get ingested at all      |
+| [article-intel](./article-intel.md)                     | `ai_conviction`, AI-admitted tickers   |
+| [theme-momentum](./theme-momentum.md)                   | `theme_snapshot`, emerging-theme notes |
 
 ## A note on nulls
 

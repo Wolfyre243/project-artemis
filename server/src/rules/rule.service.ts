@@ -165,13 +165,15 @@ export class RuleService implements OnModuleInit, OnModuleDestroy {
       Math.ceil(this.maxLookbackMinutes) + 1,
     );
 
-    const [trades, bars, news, latestTick, mentionCount] = await Promise.all([
-      this.state.getTradeWindow(symbol, lookbackMs, now),
-      this.state.getBars(symbol, '1m', barLimit),
-      this.state.getNewsWindow(symbol, lookbackMs, now),
-      this.state.getLatestTick(symbol),
-      this.state.countMentions(symbol, lookbackMs, now),
-    ]);
+    const [trades, bars, news, latestTick, mentionCount, aiConviction] =
+      await Promise.all([
+        this.state.getTradeWindow(symbol, lookbackMs, now),
+        this.state.getBars(symbol, '1m', barLimit),
+        this.state.getNewsWindow(symbol, lookbackMs, now),
+        this.state.getLatestTick(symbol),
+        this.state.countMentions(symbol, lookbackMs, now),
+        this.state.getConviction(symbol),
+      ]);
 
     return {
       symbol,
@@ -182,6 +184,7 @@ export class RuleService implements OnModuleInit, OnModuleDestroy {
       news,
       mentionCount,
       latestPrice: latestTick?.price ?? null,
+      aiConviction,
     };
   }
 

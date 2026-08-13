@@ -4,14 +4,22 @@ import {
   OnApplicationBootstrap,
   OnModuleDestroy,
 } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
 import { SchedulerRegistry } from '@nestjs/schedule';
+import { Queue } from 'bullmq';
 import type { NewsArticle } from '@artemis/shared';
+import { AiConfigProvider } from '@/config/ai.config';
 import { IngestionConfigProvider } from '@/config/ingestion.config';
 import { MarketDataRegistry } from '@/market-data/market-data.registry';
+import {
+  AI_INTEL_QUEUE,
+  ARTICLE_INTEL_JOB,
+  type ArticleIntelJob,
+} from '@/queue/queue.constants';
 import { RuleService } from '@/rules/rule.service';
 import { SignalService } from '@/signals/signal.service';
 import { UniverseService } from '@/universe/universe.service';
-import { NewsService } from './news.service';
+import { NewsService, type IngestedArticle } from './news.service';
 import { RecommendationService } from './recommendation.service';
 
 const INTERVAL_NAME = 'news-poll';
@@ -38,7 +46,9 @@ export class NewsPollerService
     private readonly signals: SignalService,
     private readonly universe: UniverseService,
     private readonly config: IngestionConfigProvider,
+    private readonly ai: AiConfigProvider,
     private readonly scheduler: SchedulerRegistry,
+    @InjectQueue(AI_INTEL_QUEUE) private readonly intel: Queue<ArticleIntelJob>,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -89,10 +99,38 @@ export class NewsPollerService
         result.unknownSymbols,
         result.persisted,
       );
+
+      await this.enqueueIntel(result.persisted);
     } catch (error) {
       this.logger.error(`News poll failed: ${(error as Error).message}`);
     } finally {
       this.running = false;
+    }
+  }
+
+  /**
+   * Hands the newly persisted articles to the AI reading pass.
+   *
+   * A queue job rather than an inline call: an LLM round trip is seconds, this
+   * method is guarded by a `running` flag, and reading inline would stall the
+   * next poll behind the model. Skipped entirely when the AI layer is off, so
+   * nothing accumulates on a queue with no consumer.
+   */
+  private async enqueueIntel(
+    persisted: readonly IngestedArticle[],
+  ): Promise<void> {
+    if (!this.ai.enabled || persisted.length === 0) return;
+
+    try {
+      await this.intel.add(ARTICLE_INTEL_JOB, {
+        newsIds: persisted.map((entry) => entry.newsId),
+      });
+    } catch (error) {
+      // The articles are already persisted and the deterministic path has
+      // already run; failing to queue the AI pass must not fail the poll.
+      this.logger.warn(
+        `Could not enqueue article intel: ${(error as Error).message}`,
+      );
     }
   }
 

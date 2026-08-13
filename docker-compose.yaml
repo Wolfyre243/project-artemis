@@ -1,6 +1,9 @@
 services:
   postgres:
-    image: postgres:16
+    # postgres:16 plus the pgvector extension, which the `event` table's
+    # embedding column needs. Same base image, so the existing data volume
+    # carries over without a reset.
+    image: pgvector/pgvector:pg16
     env_file: ./.env
     environment:
       POSTGRES_USER: ${DB_USER}

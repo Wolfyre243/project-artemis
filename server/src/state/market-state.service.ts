@@ -25,6 +25,8 @@ const key = {
   mentions: (symbol: string) => `mentions:${symbol}`,
   cooldown: (symbol: string, ruleId: string) => `cooldown:${symbol}:${ruleId}`,
   articleDedup: (externalId: string) => `dedup:news:${externalId}`,
+  headlineDedup: (fingerprint: string) => `dedup:headline:${fingerprint}`,
+  aiConviction: (symbol: string) => `ai:conviction:${symbol}`,
 };
 
 /**
@@ -283,5 +285,67 @@ export class MarketStateService {
       'NX',
     );
     return result !== 'OK';
+  }
+
+  // ------------------------------------------------------------ ai conviction
+
+  /**
+   * Publishes the AI layer's 0-100 read so a deterministic rule can threshold
+   * it.
+   *
+   * A number, never text. This is the only channel by which model output reaches
+   * the rule engine, and keeping it numeric is what lets `signal.metrics` stay as
+   * auditable as every other rule's — the evaluator that reads this cannot be
+   * influenced by prose, only by a value on the same scale as `ticker.score`.
+   *
+   * TTL'd rather than persistent: a conviction nobody has revisited in a day is
+   * a stale opinion, and a stale opinion should stop firing rules rather than
+   * keep firing them forever.
+   */
+  async recordConviction(
+    symbol: string,
+    score: number,
+    ttlSeconds: number,
+  ): Promise<void> {
+    await this.redis.set(
+      key.aiConviction(symbol),
+      String(score),
+      'EX',
+      ttlSeconds,
+    );
+  }
+
+  /** Null when the AI has no current opinion, which rules treat as no opinion. */
+  async getConviction(symbol: string): Promise<number | null> {
+    const raw = await this.redis.get(key.aiConviction(symbol));
+    if (raw === null) return null;
+
+    const score = Number(raw);
+    return Number.isFinite(score) ? score : null;
+  }
+
+  /**
+   * Claims a normalised headline, so only the first copy of a syndicated story
+   * is ever read by a model.
+   *
+   * Distinct from `isDuplicateArticle`, which keys on the provider's article id:
+   * four wires carrying the same press release produce four different ids and
+   * four rows in `news`, all legitimately. What must not happen four times is
+   * paying to read them.
+   *
+   * @returns true when the caller is the first to claim this fingerprint.
+   */
+  async claimHeadline(
+    fingerprint: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const result = await this.redis.set(
+      key.headlineDedup(fingerprint),
+      '1',
+      'EX',
+      ttlSeconds,
+      'NX',
+    );
+    return result === 'OK';
   }
 }

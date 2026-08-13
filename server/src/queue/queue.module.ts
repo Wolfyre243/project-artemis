@@ -2,7 +2,12 @@ import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { AppConfigModule } from '@/config/config.module';
 import { RedisConfigProvider } from '@/config/redis.config';
-import { AI_DIGEST_QUEUE, ALERTS_QUEUE, DIGEST_QUEUE } from './queue.constants';
+import {
+  AI_DIGEST_QUEUE,
+  AI_INTEL_QUEUE,
+  ALERTS_QUEUE,
+  DIGEST_QUEUE,
+} from './queue.constants';
 
 /**
  * Queue plumbing only — no processors live here.
@@ -30,6 +35,7 @@ import { AI_DIGEST_QUEUE, ALERTS_QUEUE, DIGEST_QUEUE } from './queue.constants';
       { name: ALERTS_QUEUE },
       { name: DIGEST_QUEUE },
       { name: AI_DIGEST_QUEUE },
+      { name: AI_INTEL_QUEUE },
     ),
   ],
   exports: [BullModule],

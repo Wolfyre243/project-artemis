@@ -1,4 +1,5 @@
 import type { ruleTypeEnum } from '@/db/schema';
+import { aiConvictionEvaluator } from './evaluators/ai-conviction.evaluator';
 import { headlineSpikeEvaluator } from './evaluators/headline-spike.evaluator';
 import { mentionSpikeEvaluator } from './evaluators/mention-spike.evaluator';
 import { newsSentimentEvaluator } from './evaluators/news-sentiment.evaluator';
@@ -27,6 +28,7 @@ export const RULE_EVALUATORS: Record<RuleType, RuleEvaluatorEntry> = {
   headline_spike: headlineSpikeEvaluator,
   news_sentiment: newsSentimentEvaluator,
   mention_spike: mentionSpikeEvaluator,
+  ai_conviction: aiConvictionEvaluator,
 };
 
 export function evaluatorFor(type: RuleType): RuleEvaluatorEntry {

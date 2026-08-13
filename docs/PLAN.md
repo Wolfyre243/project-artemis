@@ -77,10 +77,11 @@ indicators) to rate how bullish/bearish a stock currently looks.
 - Store recommended stocks inside the `ticker` table, constantly updating it's
   `buyRating`, `score`, etc. after evaluation, if applicable.
 
-### Phase 2 — AI Summarization (RAG)
+### Phase 2 — AI Summarization (RAG) and article intelligence
 
 - Isolated AI module, invoked only by: (a) the rule engine when a threshold
-  trips a rule tagged `ai`, or (b) a scheduled cron job for periodic digests.
+  trips a rule tagged `ai`, (b) a scheduled cron job for periodic digests, or
+  (c) the news poller handing off the articles it has just persisted.
 - Signal generation: Statistical models or ML that output a score (e.g. expected
   next-period return, probability of outperformance, z-score).
 - On a triggering event: build a plain-text description of the event (price
@@ -94,6 +95,47 @@ indicators) to rate how bullish/bearish a stock currently looks.
   times out — never drop the alert silently.
 - Concurrency-limit the AI digest queue so a market-wide move across many
   tickers doesn't spike LLM cost or hit rate limits.
+- **Article intelligence.** A batched LLM reading pass over ingested news that
+  extracts, per article, the tickers it concerns, the catalyst type, the sector
+  and the narrative theme. This is the half the deterministic path cannot do: it
+  matches strings, so an article naming no ticker and containing no keyword is
+  invisible to it however material it is.
+- **Theme momentum.** Aggregate those themes into hourly coverage rates and
+  z-score each theme against its own trailing baseline. Detection is
+  deterministic and free; a model is asked only to describe a theme that has
+  already broken out. See
+  [`algorithms/theme-momentum.md`](./algorithms/theme-momentum.md).
+- Cost discipline is part of the design, not a later optimisation: a free
+  deterministic pre-filter (stubs, syndicated rewrites, articles with nothing to
+  read), batched requests, byte-stable system prompts so prompt caching applies,
+  structured output with no prose in the extraction stage, embeddings written
+  for `event` rows only, and a hard daily token budget in Redis that refuses
+  rather than overspends. See
+  [`algorithms/article-intel.md`](./algorithms/article-intel.md).
+
+#### Deviation from §4.5, recorded deliberately
+
+§4.5 below says deterministic rules decide and AI only explains. Phase 2 relaxes
+that in one specific place at the maintainer's direction: **the AI may admit a
+ticker to the tracked universe on its own reading**, at or above
+`AI_ADMISSION_CONFIDENCE` (default 0.60), announcing every admission to
+Telegram, and may revise its own rating when something material changes. Do not
+read the invariant as absolute any more — read these three containments instead,
+which are what keep the relaxation local:
+
+- **A hallucinated symbol cannot be admitted.** Every ticker the model emits is
+  verified against the generated ticker universe before anything is written. The
+  model chooses which real symbol matters; it does not get a vote on which
+  symbols exist.
+- **`ticker.score` stays deterministic.** The AI writes `ai_score`, `ai_rating`,
+  `ai_confidence` and `ai_rated_at`. `SignalService.rescore` keeps sole
+  ownership of `score`, which is what the alert gate and the eventual decision
+  engine read. The two columns sitting side by side is also what triggers a
+  re-rating when they diverge.
+- **Only numbers cross into the rule engine.** An AI conviction reaches rules as
+  a single 0-100 value in Redis, thresholded by an ordinary evaluator
+  (`ai_conviction`), so the resulting `signal` row is as structured and
+  auditable as every other rule's. No model text ever reaches a decision.
 
 ### Phase 3 — Scoring & Decision Support
 
@@ -178,14 +220,22 @@ indicators) to rate how bullish/bearish a stock currently looks.
 - Deterministic rules only; when `tradingEnabled` and the decision isn't `hold`,
   submit an order (paper trading initially) and record it.
 - Never read from AI-generated output (`event` table) — this is the code-level
-  enforcement of "AI explains, deterministic rules decide."
+  enforcement of "AI explains, deterministic rules decide." Still absolute: the
+  Phase 2 deviation recorded above lets the AI _admit_ a ticker, never lets
+  anything read `event`.
 
 ### 4.6 Data Model (Postgres via Drizzle) — indicative, refine as needed
 
 - `signal` — every rule trigger, regardless of source path; source of truth for
   decision engine + backtesting.
 - `event` — AI-generated digests + their embeddings, written after processing
-  (feeds future RAG retrieval).
+  (feeds future RAG retrieval). Embeddings are `vector(1536)` via pgvector, with
+  an HNSW index over cosine distance.
+- `article_intel` (+ `article_intel_symbol`, `article_intel_theme`) — one model
+  reading per article: catalyst, sentiment, forward-looking flag, novelty,
+  confidence. Normalised, so symbols and themes go through junction tables.
+- `theme`, `theme_snapshot` — narratives the readings name, and their coverage
+  rate over time. The `sector_snapshot` pattern applied to themes.
 - `bar` — historical OHLCV data per ticker.
 - `news` — historical news items, separate from the Redis-held recent headline
   cache.

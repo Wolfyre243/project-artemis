@@ -14,6 +14,7 @@ import { SignalsModule } from './signals/signals.module';
 import { StateModule } from './state/state.module';
 import { UniverseModule } from './universe/universe.module';
 import { DiscoveryModule } from './discovery/discovery.module';
+import { AiModule } from './ai/ai.module';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { DiscoveryModule } from './discovery/discovery.module';
     IngestionModule,
     NewsModule,
     DiscoveryModule,
+    AiModule,
   ],
   controllers: [AppController],
   providers: [],

@@ -186,6 +186,41 @@ export const envSchema = z.object({
   DISCOVERY_PROMOTION_SCORE: z.coerce.number().min(0).max(100).default(80),
   /** A candidate that has produced no signal in this long goes dormant. */
   DISCOVERY_CANDIDATE_TTL_HOURS: z.coerce.number().int().positive().default(48),
+
+  // AI layer (Phase 2). AI_ENABLED=false restores Phase 1 exactly: no workers
+  // registered, no jobs enqueued, `ai`-tier signals take the template path.
+  AI_ENABLED: booleanFromEnv(false),
+  /** Extraction and re-rating. Cheap by default; these are structured calls. */
+  AI_CHAT_MODEL: z.string().min(1).default('gpt-4o-mini'),
+  /** Separate from the chat model so prose quality can be bought on its own. */
+  AI_DIGEST_MODEL: z.string().min(1).default('gpt-4o-mini'),
+  AI_EMBEDDING_MODEL: z.string().min(1).default('text-embedding-3-small'),
+  /** Per-call ceiling. A timeout routes to the fallback, it is not an error. */
+  AI_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
+  /**
+   * Hard daily token ceiling, tracked in Redis for the same reason the FMP
+   * request budget is: a restart loop is exactly when a budget is most easily
+   * burned, and an in-process counter resets with the process.
+   */
+  AI_DAILY_TOKEN_BUDGET: z.coerce.number().int().positive().default(2_000_000),
+  /** Articles per LLM request. Batching is the single largest cost saving. */
+  AI_ARTICLE_BATCH_SIZE: z.coerce.number().int().positive().default(12),
+  AI_MAX_ARTICLES_PER_PASS: z.coerce.number().int().positive().default(60),
+  /** Mirrors EVALUATE_OUTSIDE_REGULAR_SESSION; overnight wire noise is cheap to skip. */
+  AI_ANALYZE_OUTSIDE_SESSION: booleanFromEnv(false),
+  /** Model confidence a candidate must reach before the AI may admit it. */
+  AI_ADMISSION_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.6),
+  AI_MAX_ADMISSIONS_PER_SCAN: z.coerce.number().int().positive().default(5),
+  AI_MAX_ADMISSIONS_PER_DAY: z.coerce.number().int().positive().default(20),
+  /** Score points between the deterministic and AI reads that count as drastic. */
+  AI_RERATE_SCORE_DELTA: z.coerce.number().positive().default(15),
+  AI_MAX_RERATES_PER_HOUR: z.coerce.number().int().positive().default(6),
+  /** Article-rate z-score at which a theme counts as emerging. */
+  AI_THEME_MOMENTUM_Z: z.coerce.number().positive().default(2.0),
+  /** A theme naming one symbol is a company, not a trend. */
+  AI_THEME_MIN_SYMBOLS: z.coerce.number().int().positive().default(3),
+  /** How many similar past events are retrieved as digest context. */
+  AI_RAG_TOP_K: z.coerce.number().int().positive().default(4),
 });
 
 export type Env = z.infer<typeof envSchema>;
