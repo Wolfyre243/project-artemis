@@ -4,8 +4,10 @@ import { AppConfigModule } from '@/config/config.module';
 import { TelegramConfigProvider } from '@/config/telegram.config';
 import { DatabaseModule } from '@/db/db.module';
 import { QueueModule } from '@/queue/queue.module';
+import { StateModule } from '@/state/state.module';
 import { AlertProcessor } from './alert.processor';
 import { DigestProcessor } from './digest.processor';
+import { DigestRepository } from './digest.repository';
 import { TelegramService } from './telegram.service';
 
 @Module({
@@ -13,6 +15,7 @@ import { TelegramService } from './telegram.service';
     AppConfigModule,
     DatabaseModule,
     QueueModule,
+    StateModule,
     TelegrafModule.forRootAsync({
       imports: [AppConfigModule],
       inject: [TelegramConfigProvider],
@@ -26,7 +29,15 @@ import { TelegramService } from './telegram.service';
       }),
     }),
   ],
-  providers: [TelegramService, AlertProcessor, DigestProcessor],
-  exports: [TelegramService],
+  providers: [
+    TelegramService,
+    DigestRepository,
+    AlertProcessor,
+    DigestProcessor,
+  ],
+  // `DigestRepository` is exported so the AI layer renders the *same* window
+  // the template fallback would; two implementations of "the last hour" would
+  // eventually disagree in front of a reader.
+  exports: [TelegramService, DigestRepository],
 })
 export class NotificationsModule {}

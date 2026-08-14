@@ -95,6 +95,29 @@ export const envSchema = z.object({
   /** When false, price rules only evaluate during the regular session. */
   EVALUATE_OUTSIDE_REGULAR_SESSION: booleanFromEnv(false),
 
+  // Notification volume. Signals are always persisted and always reach the
+  // digests; these control only how much of that arrives as its own message.
+  /**
+   * `digest` sends template-tier signals to the digests only; `individual`
+   * restores a Telegram message per rule fire. The cooldown gate is per
+   * (symbol, rule), so `individual` means five rules on one symbol is five
+   * messages — which is why `digest` is the default.
+   */
+  ALERT_TEMPLATE_MODE: z.enum(['digest', 'individual']).default('digest'),
+  /**
+   * A floor under *all* symbol-scoped Telegram traffic, across every rule and
+   * every AI path. The per-rule cooldown cannot see the other rules; this can.
+   */
+  NOTIFY_SYMBOL_COOLDOWN_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(1_800),
+  /** Cadence of the short digest. */
+  DIGEST_INTERVAL_MINUTES: z.coerce.number().int().positive().default(15),
+  /** Movers listed in the hourly digest before it truncates. */
+  DIGEST_MAX_MOVES: z.coerce.number().int().positive().default(5),
+
   // Redis retention. Each rolling window is trimmed to these bounds on write,
   // so no key grows without limit.
   STATE_TRADE_WINDOW_SECONDS: z.coerce.number().int().positive().default(3_600),
@@ -208,7 +231,14 @@ export const envSchema = z.object({
   AI_MAX_ARTICLES_PER_PASS: z.coerce.number().int().positive().default(60),
   /** Mirrors EVALUATE_OUTSIDE_REGULAR_SESSION; overnight wire noise is cheap to skip. */
   AI_ANALYZE_OUTSIDE_SESSION: booleanFromEnv(false),
-  /** Model confidence a candidate must reach before the AI may admit it. */
+  /**
+   * Model confidence a candidate must reach to be worth a verdict call.
+   *
+   * This is a *pre-filter*, not the admission bar. It decides whether a symbol
+   * is worth spending a corroboration query and one LLM call on; whether it is
+   * actually admitted is decided afterwards by AI_CONVICTION_THRESHOLD, which
+   * weighs the model's self-report against evidence the model does not control.
+   */
   AI_ADMISSION_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.6),
   AI_MAX_ADMISSIONS_PER_SCAN: z.coerce.number().int().positive().default(5),
   AI_MAX_ADMISSIONS_PER_DAY: z.coerce.number().int().positive().default(20),
@@ -221,6 +251,36 @@ export const envSchema = z.object({
   AI_THEME_MIN_SYMBOLS: z.coerce.number().int().positive().default(3),
   /** How many similar past events are retrieved as digest context. */
   AI_RAG_TOP_K: z.coerce.number().int().positive().default(4),
+
+  // Conviction. The composite bar an AI judgment must clear before it reaches
+  // Telegram or writes a rating. Deliberately not the model's own confidence:
+  // see `ai/conviction.ts` for what the other five factors are.
+  AI_CONVICTION_THRESHOLD: z.coerce.number().min(0).max(1).default(0.8),
+  /**
+   * Distinct story clusters required before a call may be made. Syndicated
+   * copies of one press release collapse to one, so this is genuinely "how
+   * many newsrooms independently thought this was worth writing".
+   */
+  AI_MIN_INDEPENDENT_SOURCES: z.coerce.number().int().positive().default(3),
+  /** Citations that must survive being checked against the evidence block. */
+  AI_MIN_CITATIONS: z.coerce.number().int().positive().default(2),
+  /** How far back corroborating articles are gathered. */
+  AI_CORROBORATION_WINDOW_HOURS: z.coerce.number().int().positive().default(48),
+  /** Hours after which the freshness factor has halved. */
+  AI_CORROBORATION_HALF_LIFE_HOURS: z.coerce.number().positive().default(12),
+  /** Articles placed in a verdict's evidence block. */
+  AI_VERDICT_MAX_ARTICLES: z.coerce.number().int().positive().default(8),
+  /** Graded forecasts needed before a hit rate is allowed to scale anything. */
+  AI_CALIBRATION_MIN_SAMPLES: z.coerce.number().int().positive().default(20),
+  AI_CALIBRATION_LOOKBACK_DAYS: z.coerce.number().int().positive().default(90),
+
+  // AI-written digests.
+  /** Articles placed in a digest's evidence block. */
+  AI_DIGEST_MAX_ARTICLES: z.coerce.number().int().positive().default(20),
+  /** Ranked articles printed in a digest. */
+  DIGEST_MAX_RANKED: z.coerce.number().int().positive().default(5),
+  /** When false, the hourly digest summarises but makes no calls. */
+  AI_DIGEST_PREDICTIONS: booleanFromEnv(true),
 });
 
 export type Env = z.infer<typeof envSchema>;

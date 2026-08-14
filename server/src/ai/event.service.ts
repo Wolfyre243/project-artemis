@@ -7,7 +7,12 @@ import { EMBEDDINGS_TOKEN, type Embeddings } from './llm.provider';
 
 /** An AI output on its way into long-term memory. */
 export interface RecordableEvent {
-  kind: 'signal_digest' | 'article_intel' | 'theme_scan' | 'rerate';
+  kind:
+    | 'signal_digest'
+    | 'article_intel'
+    | 'theme_scan'
+    | 'rerate'
+    | 'window_digest';
   summary: string;
   model: string;
   symbol?: string | null;

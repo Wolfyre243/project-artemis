@@ -131,12 +131,25 @@ export const recommendationKindEnum = pgEnum('recommendation_kind', [
  * - `article_intel` — the reasoning behind an AI-admitted ticker.
  * - `theme_scan` — the description of a theme whose momentum was detected.
  * - `rerate` — the thesis behind a revised `ticker.ai_score`.
+ * - `window_digest` — an AI-written periodic digest of one time window.
  */
 export const aiEventKindEnum = pgEnum('ai_event_kind', [
   'signal_digest',
   'article_intel',
   'theme_scan',
   'rerate',
+  'window_digest',
+]);
+
+/**
+ * Which judgment produced a forecast. All three go through the same
+ * corroboration and conviction gate, and all three are graded identically —
+ * the value exists so hit rates can be compared per door.
+ */
+export const forecastSourceEnum = pgEnum('forecast_source', [
+  'admission',
+  'rerate',
+  'digest',
 ]);
 
 /**
@@ -286,25 +299,41 @@ export const rule = pgTable('rule', {
   isActive: boolean('is_active').notNull().default(true),
 });
 
-export const news = pgTable('news', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  /**
-   * Provider-namespaced identifier (e.g. `finnhub:7391882`). Unique, so
-   * re-polling an article the poller has already seen is a no-op at the
-   * database level as well as in the Redis dedup cache.
-   */
-  externalId: varchar('external_id', { length: 255 }).notNull().unique(),
-  headline: text('headline').notNull(),
-  summary: text('summary'),
-  url: text('url'),
-  sourceId: uuid('source_id').references((): AnyPgColumn => source.id, {
-    onDelete: 'cascade',
-    onUpdate: 'cascade',
-  }),
-  publishedAt: timestamp('published_at', { withTimezone: true }).notNull(),
-  sentimentScore: real('sentiment_score'),
-  ...timestamps,
-});
+export const news = pgTable(
+  'news',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    /**
+     * Provider-namespaced identifier (e.g. `finnhub:7391882`). Unique, so
+     * re-polling an article the poller has already seen is a no-op at the
+     * database level as well as in the Redis dedup cache.
+     */
+    externalId: varchar('external_id', { length: 255 }).notNull().unique(),
+    headline: text('headline').notNull(),
+    summary: text('summary'),
+    url: text('url'),
+    sourceId: uuid('source_id').references((): AnyPgColumn => source.id, {
+      onDelete: 'cascade',
+      onUpdate: 'cascade',
+    }),
+    publishedAt: timestamp('published_at', { withTimezone: true }).notNull(),
+    sentimentScore: real('sentiment_score'),
+    /**
+     * SHA-1 of the normalised headline. Deliberately not unique: syndicated
+     * copies are all legitimately separate articles, and the point of the
+     * column is to be able to *group* them later. Corroboration counts
+     * distinct fingerprints, so four wires carrying one press release count
+     * as one source rather than four. Null on rows written before the column
+     * existed; those fall back to being their own singleton cluster.
+     */
+    headlineFingerprint: varchar('headline_fingerprint', { length: 40 }),
+    ...timestamps,
+  },
+  (table) => [
+    index('news_published_at_idx').on(table.publishedAt.desc()),
+    index('news_headline_fingerprint_idx').on(table.headlineFingerprint),
+  ],
+);
 
 export const source = pgTable('source', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -666,4 +695,93 @@ export const themeSnapshot = pgTable(
       table.capturedAt.desc(),
     ),
   ],
+);
+
+/**
+ * A dated, falsifiable claim about where a symbol is headed.
+ *
+ * This table exists so "confidence" can eventually mean something measured. A
+ * row is written whenever the AI states a direction, and a deterministic cron
+ * fills `resolved_at`, `realized_percent` and `directional_hit` once the
+ * horizon has elapsed. The resulting hit rate feeds back into the conviction
+ * arithmetic as a calibration factor, which is the only honest way to earn the
+ * word "accuracy".
+ *
+ * Like `event`, this is AI output: **the decision engine must never read this
+ * table** (`docs/PLAN.md` §4.5).
+ */
+export const forecast = pgTable(
+  'forecast',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    symbol: varchar('symbol', { length: 10 })
+      .notNull()
+      .references((): AnyPgColumn => ticker.symbol, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    source: forecastSourceEnum('source').notNull(),
+    /** The generated text this forecast accompanied; null if none was stored. */
+    eventId: uuid('event_id').references((): AnyPgColumn => event.id, {
+      onDelete: 'set null',
+      onUpdate: 'cascade',
+    }),
+    stance: signalDirectionEnum('stance').notNull(),
+    aiScore: real('ai_score').notNull(),
+    /** The composite gate value, not the model's own confidence. */
+    conviction: real('conviction').notNull(),
+    /**
+     * The conviction breakdown exactly as it was computed. Stored rather than
+     * recomputed because the thresholds it was measured against are tunable,
+     * and a later tuning must not silently rewrite history.
+     */
+    factors: jsonb('factors').notNull().$type<Record<string, number>>(),
+    /** Null when the model declined to put a number on the size of the move. */
+    expectedMovePercent: real('expected_move_percent'),
+    horizonDays: integer('horizon_days').notNull(),
+    /** The price the claim was made against; the denominator when grading. */
+    basePrice: real('base_price').notNull(),
+    madeAt: timestamp('made_at', { withTimezone: true }).notNull().defaultNow(),
+    /** Null until the horizon has elapsed and the grader has run. */
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    realizedPercent: real('realized_percent'),
+    /** Whether the direction was right, regardless of the magnitude. */
+    directionalHit: boolean('directional_hit'),
+    ...timestamps,
+  },
+  (table) => [
+    index('forecast_symbol_made_at_idx').on(table.symbol, table.madeAt.desc()),
+    index('forecast_resolved_at_idx').on(table.resolvedAt, table.madeAt),
+  ],
+);
+
+/**
+ * Which articles a forecast actually leaned on.
+ *
+ * Written from the citations that survived validation — a citation naming an
+ * article outside the evidence block never reaches this table. That is the
+ * provenance record: after the fact, every claim can be traced to the specific
+ * rows the model was shown and chose to cite.
+ */
+export const forecastCitation = pgTable(
+  'forecast_citation',
+  {
+    forecastId: uuid('forecast_id')
+      .notNull()
+      .references((): AnyPgColumn => forecast.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    newsId: uuid('news_id')
+      .notNull()
+      .references((): AnyPgColumn => news.id, {
+        onDelete: 'cascade',
+        onUpdate: 'cascade',
+      }),
+    /** Whether this article was cited for or against the forecast's stance. */
+    stance: signalDirectionEnum('stance').notNull(),
+    claim: text('claim').notNull(),
+    ...timestamps,
+  },
+  (table) => [primaryKey({ columns: [table.forecastId, table.newsId] })],
 );

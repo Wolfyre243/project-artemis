@@ -25,6 +25,12 @@ const move = (overrides: Partial<PriceMove> = {}): PriceMove => ({
   ...overrides,
 });
 
+const aSignal = {
+  symbol: 'AAPL',
+  ruleName: '5min pct move',
+  direction: 'bullish' as const,
+};
+
 describe('formatFiveMinuteDigest', () => {
   it('returns null when nothing happened', () => {
     expect(
@@ -55,7 +61,7 @@ describe('formatFiveMinuteDigest', () => {
 
   it('renders headlines with the publisher as the link', () => {
     const message = formatFiveMinuteDigest({
-      signals: [],
+      signals: [aSignal],
       recommendations: [],
       headlines: [headline()],
       articleCount: 12,
@@ -68,7 +74,7 @@ describe('formatFiveMinuteDigest', () => {
 
   it('escapes the headline text but not the link target', () => {
     const message = formatFiveMinuteDigest({
-      signals: [],
+      signals: [aSignal],
       recommendations: [],
       headlines: [
         headline({
@@ -85,7 +91,7 @@ describe('formatFiveMinuteDigest', () => {
 
   it('falls back to a plain publisher when the article has no url', () => {
     const message = formatFiveMinuteDigest({
-      signals: [],
+      signals: [aSignal],
       recommendations: [],
       headlines: [headline({ url: null })],
       articleCount: 1,
@@ -97,7 +103,7 @@ describe('formatFiveMinuteDigest', () => {
 
   it('omits the ticker tag for unresolved market news', () => {
     const message = formatFiveMinuteDigest({
-      signals: [],
+      signals: [aSignal],
       recommendations: [],
       headlines: [headline({ symbols: [], headline: 'Stocks drift higher' })],
       articleCount: 1,
@@ -109,7 +115,7 @@ describe('formatFiveMinuteDigest', () => {
   it('truncates a long headline at a word boundary', () => {
     const long = `Regulators approve the ${'very '.repeat(40)}long deal`;
     const message = formatFiveMinuteDigest({
-      signals: [],
+      signals: [aSignal],
       recommendations: [],
       headlines: [headline({ headline: long })],
       articleCount: 1,
@@ -121,7 +127,7 @@ describe('formatFiveMinuteDigest', () => {
 
   it('still reports the count when articles arrived but no headline was picked', () => {
     const message = formatFiveMinuteDigest({
-      signals: [],
+      signals: [aSignal],
       recommendations: [],
       headlines: [],
       articleCount: 4,
@@ -129,12 +135,27 @@ describe('formatFiveMinuteDigest', () => {
 
     expect(message).toContain('*Articles ingested:* 4');
   });
+
+  it('stays silent for a window that only ingested articles', () => {
+    // The feed always has articles in it. Firing on that alone meant a digest
+    // every interval regardless of whether anything happened, which is what
+    // teaches a reader to stop opening them.
+    expect(
+      formatFiveMinuteDigest({
+        signals: [],
+        recommendations: [],
+        headlines: [headline()],
+        articleCount: 40,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe('formatHourlyDigest', () => {
   const base = {
     moves: [move()],
     headlines: [headline()],
+    maxMoves: 5,
     signalCount: 3,
     recommendations: [],
     articleCount: 20,
@@ -145,6 +166,7 @@ describe('formatHourlyDigest', () => {
       formatHourlyDigest({
         moves: [],
         headlines: [],
+        maxMoves: 5,
         signalCount: 0,
         recommendations: [],
         articleCount: 0,
@@ -207,10 +229,34 @@ describe('formatHourlyDigest', () => {
     expect(message).toContain('1 buy candidate\\(s\\): NDAQ');
   });
 
+  it('caps the movers list and says how many were dropped', () => {
+    // One line per symbol that happened to have a bar made this the longest
+    // message the system sent, most of it noise.
+    const moves = ['AAPL', 'MSFT', 'NVDA', 'AMD', 'AVGO', 'INTC', 'MU'].map(
+      (symbol, index) => move({ symbol, percentChange: 10 - index }),
+    );
+    const message = formatHourlyDigest({
+      ...base,
+      moves,
+      maxMoves: 5,
+    }) as string;
+
+    expect(message).toContain('*AAPL*');
+    expect(message).not.toContain('*MU*');
+    expect(message).toContain('_\\+2 more_');
+  });
+
+  it('omits the tail line when nothing was dropped', () => {
+    const message = formatHourlyDigest({ ...base, maxMoves: 5 }) as string;
+
+    expect(message).not.toContain('more_');
+  });
+
   it('sends even when no rule fired, as long as price moved', () => {
     const message = formatHourlyDigest({
       moves: [move()],
       headlines: [],
+      maxMoves: 5,
       signalCount: 0,
       recommendations: [],
       articleCount: 0,

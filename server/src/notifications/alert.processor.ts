@@ -16,6 +16,8 @@ import {
   type AiMessageJob,
   type TemplateAlertJob,
 } from '@/queue/queue.constants';
+import { NotificationConfigProvider } from '@/config/notification.config';
+import { MarketStateService } from '@/state/market-state.service';
 import { formatAlert } from './alert.formatter';
 import { TelegramService } from './telegram.service';
 
@@ -41,15 +43,20 @@ export class AlertProcessor extends WorkerHost {
   constructor(
     @Inject(DATABASE_CLIENT_TOKEN) private readonly db: DatabaseClient,
     private readonly telegram: TelegramService,
+    private readonly state: MarketStateService,
+    private readonly config: NotificationConfigProvider,
   ) {
     super();
   }
 
   async process(job: Job<TemplateAlertJob | AiMessageJob>): Promise<void> {
     if (job.name === AI_MESSAGE_JOB) {
+      const data = job.data as AiMessageJob;
+      if (data.symbol && !(await this.mayNotify(data.symbol))) return;
+
       // Already formatted and escaped by the AI layer; this worker exists only
       // to serialise it behind the shared rate limiter.
-      await this.telegram.sendMarkdown((job.data as AiMessageJob).text);
+      await this.telegram.sendMarkdown(data.text);
       this.logger.log('AI message sent');
       return;
     }
@@ -84,6 +91,11 @@ export class AlertProcessor extends WorkerHost {
       return;
     }
 
+    // Claimed after the row is loaded so a missing signal does not consume the
+    // symbol's cooldown, and before the send so the claim and the message
+    // cannot come apart.
+    if (!(await this.mayNotify(row.symbol))) return;
+
     await this.telegram.sendMarkdown(
       formatAlert({
         symbol: row.symbol,
@@ -105,6 +117,25 @@ export class AlertProcessor extends WorkerHost {
     );
 
     this.logger.log(`Alert sent for ${row.symbol} "${row.ruleName}"`);
+  }
+
+  /**
+   * The global per-symbol floor.
+   *
+   * Independent of the per-rule cooldown, which cannot see the other rules: one
+   * piece of news can trip a percent-move rule, a volume rule and a headline
+   * rule inside a minute, clearing three separate cooldowns for what a reader
+   * experiences as one event.
+   */
+  private async mayNotify(symbol: string): Promise<boolean> {
+    const claimed = await this.state.claimNotify(
+      symbol,
+      this.config.symbolCooldownSeconds,
+    );
+    if (!claimed) {
+      this.logger.debug(`${symbol} is inside its notify cooldown, skipping`);
+    }
+    return claimed;
   }
 
   /**

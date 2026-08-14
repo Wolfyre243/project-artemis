@@ -34,11 +34,12 @@ decide.** The decision engine reads structured `signal` rows only and must never
 consume AI-generated text.
 
 **One deliberate exception, recorded in `docs/PLAN.md` Phase 2:** the AI layer
-may admit a ticker to the universe on its own reading at ≥
-`AI_ADMISSION_CONFIDENCE` (default 0.60) and may revise its own rating. Read the
-three containments in that section before changing anything in `server/src/ai/`
-— a hallucinated symbol cannot be admitted, `ticker.score` stays deterministic,
-and only numbers cross into the rule engine.
+may admit a ticker to the universe on its own reading and may revise its own
+rating. Read the four containments in that section before changing anything in
+`server/src/ai/` — a hallucinated symbol cannot be admitted, one article is
+never enough (a corroborated, cited verdict at conviction ≥
+`AI_CONVICTION_THRESHOLD` is), `ticker.score` stays deterministic, and only
+numbers cross into the rule engine.
 
 ## Commands
 
@@ -58,6 +59,7 @@ pnpm --filter server db:generate    # drizzle-kit generate (writes server/drizzl
 pnpm --filter server db:deploy      # drizzle-kit migrate
 pnpm --filter server db:seed        # tsx src/db/seed.ts
 pnpm --filter server universe:refresh  # regenerate server/data/ticker-universe.json
+pnpm --filter server news:fingerprint  # one-off: backfill news.headline_fingerprint
 pnpm --filter @artemis/shared build    # tsc, required before the server typechecks
 pnpm --filter @artemis/shared typecheck
 ```
@@ -88,8 +90,9 @@ must run compiled (`node dist/main.js`), not through `tsx`.
   `signals/` (cooldown gate, persistence, scoring), `news/` (poller, symbol
   extraction, recommendations), `notifications/` (Telegram, alert and digest
   workers), `queue/` (BullMQ wiring), `market/` (session clock), `ai/`
-  (LangChain chains, article intelligence, admission, themes, re-rating, RAG
-  digest worker).
+  (LangChain chains, article intelligence, corroboration, conviction, verdicts,
+  admission, themes, re-rating, forecasts, RAG digest worker, AI-written
+  periodic digests).
 - `packages/shared/` — `@artemis/shared`, Zod schemas + inferred types shared
   across packages: `Tick`, `Quote`, `Bar`, `NewsArticle`, `Signal`. Emits
   CommonJS so the CommonJS server can require it; run its `build` before
@@ -137,10 +140,10 @@ that is ordered ahead of the table migration. The two images are built on
 different Debian bases, so a volume created under `postgres:16` logs a
 `collation version mismatch` warning on every connection after the swap; it is
 cosmetic, and one `ALTER DATABASE artemis REFRESH COLLATION VERSION;` clears it.
-Note this is the RC line —
-relations use the new `defineRelations(schema, (r) => ...)` API in
-`server/src/db/relations.ts`, kept in a separate file from the tables and passed
-into `drizzle({ connection, relations })`. Do not use the legacy `relations()`
+Note this is the RC line — relations use the new
+`defineRelations(schema, (r) => ...)` API in `server/src/db/relations.ts`, kept
+in a separate file from the tables and passed into
+`drizzle({ connection, relations })`. Do not use the legacy `relations()`
 helper.
 
 - `server/src/db/schema.ts` — tables only, one `pgTable` per entity.
@@ -210,6 +213,35 @@ universe is now dynamic rather than watchlist-bound. Worth knowing:
   `TEMPLATE_ALERT_JOB` for the same signal. `ai`-tier jobs are queued with
   `attempts: 1`, overriding the global `attempts: 3`, because retrying an LLM
   twice more only spends money to reach the same fallback.
+- **No AI judgment reaches Telegram on one article.** `VerdictService` is the
+  single door: corroborate (free SQL, and it refuses before the model is called
+  when the evidence is thin) → verdict chain → `validateVerdict` → composite
+  `computeConviction` ≥ `AI_CONVICTION_THRESHOLD` (0.80). Admission and re-rate
+  both go through it, on purpose — a laxer second path would admit on evidence
+  the first refuses. See `docs/algorithms/{corroboration,conviction}.md`.
+- **A citation that does not resolve is dropped, and the drop costs the model.**
+  `validateVerdict` matches every `articleIndex` against the evidence block
+  actually supplied; only surviving citations feed the citation factor and the
+  `too_few_citations` blocker. Same containment as verifying a ticker against
+  the universe, applied to sources.
+- **Every accepted call is recorded and graded.** `forecast` +
+  `forecast_citation` hold the claim and its provenance; `ForecastService.grade`
+  scores the direction hourly and the hit rate returns as a calibration
+  multiplier. Below `AI_CALIBRATION_MIN_SAMPLES` the multiplier is exactly 1 and
+  no track record is printed — conviction is a policy score, not an accuracy
+  claim, and no Telegram string may say otherwise.
+- **Both digests are AI-written, with the template as fallback.**
+  `DigestProcessor` gathers the window (via `DigestRepository`, shared so the
+  two renderers cannot disagree) and hands it to `AI_DIGEST_QUEUE` by job name;
+  `WindowDigestService` summarises it, ranks the window's articles, and — hourly
+  — makes up to three predictions through the same conviction gate. Any failure
+  re-enqueues the digest job with `force: true` for a deterministic render.
+- **Telegram volume has three levers.** `ALERT_TEMPLATE_MODE=digest` (default)
+  stops template-tier signals sending individually — they are still persisted,
+  rescored and included in the digests; `NOTIFY_SYMBOL_COOLDOWN_SECONDS` is a
+  global per-symbol floor in `AlertProcessor` that the per-rule cooldown cannot
+  provide, since it cannot see the other rules; `DIGEST_MAX_MOVES` caps the
+  hourly price block that used to be unbounded.
 - **Every LLM call goes through `AiBudgetService.spend`.** It reserves an
   estimate in `budget:openai:tokens:YYYY-MM-DD` before the call and reconciles
   the real usage after, mirroring the FMP daily-request budget and for the same
@@ -233,7 +265,8 @@ universe is now dynamic rather than watchlist-bound. Worth knowing:
 - Tests are colocated `*.spec.ts` and cover the pure logic — indicators, market
   clock, alert formatting, scoring, symbol extraction, and the AI layer's pure
   halves (reading filter, intel validator, event text, theme momentum, re-rate
-  trigger, AI formatters). Services with I/O are currently verified by running
+  trigger, corroboration, conviction, verdict/digest validators, forecast
+  grading, AI formatters). Services with I/O are currently verified by running
   the stack, not by unit tests. **There is no mocking infrastructure at all** —
   no `jest.mock`, no `Test.createTestingModule` — so anything worth testing is
   extracted into a pure function and the LLM stays out of the suite entirely.

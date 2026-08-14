@@ -113,20 +113,50 @@ indicators) to rate how bullish/bearish a stock currently looks.
   rather than overspends. See
   [`algorithms/article-intel.md`](./algorithms/article-intel.md).
 
+- **Corroboration before conviction.** No AI judgment reaches Telegram or writes
+  a rating on one article. A symbol's recent readings are folded into
+  _independent story clusters_ — syndicated copies of one press release collapse
+  to one — and a call needs at least `AI_MIN_INDEPENDENT_SOURCES` of them
+  agreeing. See [`algorithms/corroboration.md`](./algorithms/corroboration.md).
+- **Cited, and the citations are checked.** The verdict chain must point at
+  specific numbered articles from the evidence block it was given; any citation
+  outside that block is dropped in code before it counts toward anything, so
+  inventing a source makes a verdict weaker rather than stronger.
+- **A composite gate, not a self-report.** Model confidence is one term of six
+  in `computeConviction`, alongside corroboration, direction consistency,
+  freshness, surviving-citation count and a measured track record. The bar is
+  `AI_CONVICTION_THRESHOLD` (default 0.80). It is a policy score, not a
+  probability. See [`algorithms/conviction.md`](./algorithms/conviction.md).
+- **Every call is recorded and graded.** A verdict commits to a direction, an
+  expected move and a horizon; a `forecast` row and its `forecast_citation` rows
+  are written, and an hourly cron scores them against what the price actually
+  did. The resulting hit rate feeds back as the calibration factor and is the
+  only thing allowed to be described to a reader as accuracy. See
+  [`algorithms/forecast-calibration.md`](./algorithms/forecast-calibration.md).
+- **The digests are written, not printed.** The 15-minute and hourly digests are
+  a model reading of the window: what moved, what news explains it, and which of
+  the window's articles mattered, ranked. The hourly one also makes up to three
+  predictions, each through the same corroboration and conviction gate and each
+  recorded as a graded forecast. Any failure falls back to the deterministic
+  digest, so a digest never depends on the LLM being healthy.
+
 #### Deviation from §4.5, recorded deliberately
 
 §4.5 below says deterministic rules decide and AI only explains. Phase 2 relaxes
 that in one specific place at the maintainer's direction: **the AI may admit a
-ticker to the tracked universe on its own reading**, at or above
-`AI_ADMISSION_CONFIDENCE` (default 0.60), announcing every admission to
-Telegram, and may revise its own rating when something material changes. Do not
-read the invariant as absolute any more — read these three containments instead,
-which are what keep the relaxation local:
+ticker to the tracked universe on its own reading**, announcing every admission
+to Telegram, and may revise its own rating when something material changes. Do
+not read the invariant as absolute any more — read these four containments
+instead, which are what keep the relaxation local:
 
 - **A hallucinated symbol cannot be admitted.** Every ticker the model emits is
   verified against the generated ticker universe before anything is written. The
   model chooses which real symbol matters; it does not get a vote on which
   symbols exist.
+- **One article is never enough.** `AI_ADMISSION_CONFIDENCE` (default 0.60) is a
+  _pre-filter_ deciding whether a candidate is worth one corroboration query and
+  one model call. Admission itself requires a corroborated, cited verdict at
+  conviction ≥ `AI_CONVICTION_THRESHOLD`, and writes a graded forecast.
 - **`ticker.score` stays deterministic.** The AI writes `ai_score`, `ai_rating`,
   `ai_confidence` and `ai_rated_at`. `SignalService.rescore` keeps sole
   ownership of `score`, which is what the alert gate and the eventual decision
@@ -219,10 +249,10 @@ which are what keep the relaxation local:
 - Deliberately decoupled: an independent consumer of new `signal` rows.
 - Deterministic rules only; when `tradingEnabled` and the decision isn't `hold`,
   submit an order (paper trading initially) and record it.
-- Never read from AI-generated output (`event` table) — this is the code-level
-  enforcement of "AI explains, deterministic rules decide." Still absolute: the
-  Phase 2 deviation recorded above lets the AI _admit_ a ticker, never lets
-  anything read `event`.
+- Never read from AI-generated output (`event` and `forecast` tables) — this is
+  the code-level enforcement of "AI explains, deterministic rules decide." Still
+  absolute: the Phase 2 deviation recorded above lets the AI _admit_ a ticker,
+  never lets anything read those tables.
 
 ### 4.6 Data Model (Postgres via Drizzle) — indicative, refine as needed
 
@@ -231,6 +261,10 @@ which are what keep the relaxation local:
 - `event` — AI-generated digests + their embeddings, written after processing
   (feeds future RAG retrieval). Embeddings are `vector(1536)` via pgvector, with
   an HNSW index over cosine distance.
+- `forecast` (+ `forecast_citation`) — every dated claim the AI has made, with
+  the conviction breakdown that let it through and the articles it cited, graded
+  against the realised move once the horizon elapses. AI output, so the decision
+  engine must never read it either.
 - `article_intel` (+ `article_intel_symbol`, `article_intel_theme`) — one model
   reading per article: catalyst, sentiment, forward-looking flag, novelty,
   confidence. Normalised, so symbols and themes go through junction tables.

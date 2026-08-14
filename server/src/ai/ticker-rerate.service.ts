@@ -8,44 +8,33 @@ import { DATABASE_CLIENT_TOKEN, type DatabaseClient } from '@/db/db.module';
 import {
   articleIntel as articleIntelTable,
   articleIntelSymbol as articleIntelSymbolTable,
-  news as newsTable,
-  rule as ruleTable,
   sector as sectorTable,
   signal as signalTable,
   ticker as tickerTable,
-  tickerNews as tickerNewsTable,
 } from '@/db/schema';
-import { formatAiRerate } from '@/notifications/ai.formatter';
+import { formatAiVerdict } from '@/notifications/ai.formatter';
 import {
   AI_MESSAGE_JOB,
   ALERTS_QUEUE,
   type AiMessageJob,
 } from '@/queue/queue.constants';
 import { MarketStateService } from '@/state/market-state.service';
-import { AiBudgetService } from './ai-budget.service';
-import { rerateTicker, renderRerateContext } from './chains/rerate.chain';
 import { EventService } from './event.service';
-import { estimateTokens } from './article-intel.filter';
-import { CHAT_MODEL_TOKEN, type ChatModel } from './llm.provider';
 import {
   rerateTrigger,
   TRIGGER_LABEL,
   type RerateCandidate,
   type RerateTrigger,
 } from './rerate.trigger';
+import { VerdictService } from './verdict.service';
 
-/** How far back signals and headlines are gathered as context. */
+/** How far back catalysts are gathered when deciding whether to re-rate. */
 const CONTEXT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 /** The window the direction-flip check reads. */
 const FLIP_WINDOW_MS = 60 * 60 * 1_000;
-const MAX_CONTEXT_SIGNALS = 5;
-const MAX_CONTEXT_HEADLINES = 5;
 
 /** Confidence a catalyst needs before it justifies a call. */
 const MINIMUM_CATALYST_CONFIDENCE = 0.6;
-
-/** Roughly the fixed instructions plus the structured-output schema. */
-const PROMPT_OVERHEAD = 900;
 
 /** Matches the admission path: a day, refreshed on every revision. */
 const CONVICTION_TTL_SECONDS = 24 * 60 * 60;
@@ -68,11 +57,10 @@ export class TickerRerateService {
 
   constructor(
     @Inject(DATABASE_CLIENT_TOKEN) private readonly db: DatabaseClient,
-    @Inject(CHAT_MODEL_TOKEN) private readonly model: ChatModel,
     @InjectQueue(ALERTS_QUEUE) private readonly alerts: Queue<AiMessageJob>,
-    private readonly budget: AiBudgetService,
     private readonly events: EventService,
     private readonly state: MarketStateService,
+    private readonly verdicts: VerdictService,
     private readonly config: AiConfigProvider,
   ) {}
 
@@ -180,50 +168,39 @@ export class TickerRerateService {
       .where(eq(tickerTable.symbol, candidate.symbol))
       .limit(1);
 
-    const [signals, headlines] = await Promise.all([
-      this.recentSignals(candidate.symbol),
-      this.recentHeadlines(candidate.symbol),
-    ]);
-
-    // Retrieval uses the symbol's own history, so the query text is the
-    // situation as it stands rather than the article that started it.
-    const query = `${candidate.symbol} ${TRIGGER_LABEL[trigger]}. ${headlines
-      .map((entry) => entry.headline)
-      .join(' ')}`;
-    const embedding = await this.events.embed(query);
-    const precedents = await this.events.similar(candidate.symbol, embedding);
-
-    const context = {
+    const request = {
       symbol: candidate.symbol,
       name: row?.name ?? null,
       sectorSlug: row?.sectorSlug ?? null,
-      trigger: TRIGGER_LABEL[trigger],
+      reason: TRIGGER_LABEL[trigger],
+      // Measured against the rating being revised, so "the evidence has turned
+      // against this" shows up as contradiction rather than as thin support.
+      stance: stanceOf(candidate.aiRating),
       deterministicScore: candidate.score,
       previousAiScore: candidate.aiScore,
       previousAiRating: candidate.aiRating,
-      signals,
-      headlines,
-      precedents,
+      source: 'rerate' as const,
     };
 
-    const estimate =
-      estimateTokens(renderRerateContext(context)) + PROMPT_OVERHEAD;
+    // The same bar as admission. It would make no sense to demand several
+    // independent sources before tracking a symbol and then revise its rating
+    // on one article.
+    const outcome = await this.verdicts.judge(request);
+    if (!outcome) {
+      this.logger.debug(
+        `${candidate.symbol}: not enough corroboration to re-rate`,
+      );
+      return;
+    }
 
-    const rerate = await this.budget.spend(
-      `rerate ${candidate.symbol}`,
-      estimate,
-      async () => {
-        const { rerate, tokens } = await rerateTicker(this.model, context);
-        return { result: rerate, tokens };
-      },
-    );
+    const verdict = outcome.verdict;
 
     await this.db
       .update(tickerTable)
       .set({
-        aiScore: rerate.aiScore,
-        aiRating: rerate.rating,
-        aiConfidence: rerate.confidence,
+        aiScore: verdict.aiScore,
+        aiRating: verdict.rating,
+        aiConfidence: outcome.conviction.conviction,
         aiRatedAt: new Date(),
       })
       .where(eq(tickerTable.symbol, candidate.symbol));
@@ -232,44 +209,58 @@ export class TickerRerateService {
     // a view that is still being maintained keeps firing, a stale one expires.
     await this.state.recordConviction(
       candidate.symbol,
-      rerate.aiScore,
+      verdict.aiScore,
       CONVICTION_TTL_SECONDS,
     );
 
-    await this.events.record({
+    const eventId = await this.events.record({
       kind: 'rerate',
       symbol: candidate.symbol,
-      summary: rerate.thesis,
+      summary: verdict.thesis,
       model: this.config.chatModel,
     });
 
-    // The model's own `changed` flag is not enough on its own: a revision from
-    // 62 to 64 is not news, however the model characterises it. The stored delta
-    // has to clear the same threshold that triggered the review.
+    if (outcome.accepted) {
+      await this.verdicts.recordForecast(request, outcome, eventId);
+    }
+
+    // A revision from 62 to 64 is not news however well argued it is, and a
+    // well-argued revision the evidence does not support is not news either.
+    // Both bars, because they refuse different things.
     const delta =
       candidate.aiScore === null
         ? Infinity
-        : Math.abs(rerate.aiScore - candidate.aiScore);
+        : Math.abs(verdict.aiScore - candidate.aiScore);
 
-    if (rerate.changed && delta >= this.config.rerateScoreDelta) {
+    if (outcome.accepted && delta >= this.config.rerateScoreDelta) {
       await this.alerts.add(AI_MESSAGE_JOB, {
-        text: formatAiRerate({
+        symbol: candidate.symbol,
+        text: formatAiVerdict({
+          kind: 'rerate',
           symbol: candidate.symbol,
+          name: row?.name ?? null,
+          sectorSlug: row?.sectorSlug ?? null,
+          stance: verdict.stance,
+          aiScore: verdict.aiScore,
+          rating: verdict.rating,
+          conviction: outcome.conviction.conviction,
+          expectedMovePercent: verdict.expectedMovePercent,
+          horizonDays: verdict.horizonDays,
+          thesis: verdict.thesis,
+          keyRisk: verdict.keyRisk,
+          independentSources: outcome.corroboration.independentSources,
+          publishers: outcome.corroboration.publishers,
+          citations: verdict.supporting,
+          calibration: outcome.calibration,
+          minimumSamples: this.config.calibrationMinSamples,
           previousScore: candidate.aiScore,
-          previousRating: candidate.aiRating,
-          aiScore: rerate.aiScore,
-          aiRating: rerate.rating,
-          confidence: rerate.confidence,
-          deterministicScore: candidate.score,
-          thesis: rerate.thesis,
-          trigger: TRIGGER_LABEL[trigger],
         }),
       });
     }
 
     this.logger.log(
       `AI RE-RATED ${candidate.symbol}: ${candidate.aiScore?.toFixed(0) ?? 'n/a'} → ` +
-        `${rerate.aiScore.toFixed(0)} (${trigger})`,
+        `${verdict.aiScore.toFixed(0)} (${trigger}, conviction ${outcome.conviction.conviction.toFixed(2)})`,
     );
   }
 
@@ -344,41 +335,6 @@ export class TickerRerateService {
     }
     return bySymbol;
   }
-
-  private async recentSignals(symbol: string) {
-    return this.db
-      .select({
-        ruleName: ruleTable.name,
-        direction: signalTable.direction,
-        triggeredAt: signalTable.triggeredAt,
-      })
-      .from(signalTable)
-      .innerJoin(ruleTable, eq(signalTable.ruleId, ruleTable.id))
-      .where(
-        and(
-          eq(signalTable.symbol, symbol),
-          gte(
-            signalTable.triggeredAt,
-            new Date(Date.now() - CONTEXT_WINDOW_MS),
-          ),
-        ),
-      )
-      .orderBy(desc(signalTable.triggeredAt))
-      .limit(MAX_CONTEXT_SIGNALS);
-  }
-
-  private async recentHeadlines(symbol: string) {
-    return this.db
-      .select({
-        headline: newsTable.headline,
-        publishedAt: newsTable.publishedAt,
-      })
-      .from(tickerNewsTable)
-      .innerJoin(newsTable, eq(tickerNewsTable.newsId, newsTable.id))
-      .where(eq(tickerNewsTable.symbol, symbol))
-      .orderBy(desc(newsTable.publishedAt))
-      .limit(MAX_CONTEXT_HEADLINES);
-  }
 }
 
 /** How far the two scores disagree; unrated symbols sort last. */
@@ -386,4 +342,17 @@ function divergence(entry: { candidate: RerateCandidate }): number {
   const { score, aiScore } = entry.candidate;
   if (score === null || aiScore === null) return 0;
   return Math.abs(score - aiScore);
+}
+
+/**
+ * The direction a standing rating implies.
+ *
+ * Corroboration is measured against a claim, and the claim under review is the
+ * rating being revised — so evidence that has turned is counted as
+ * contradiction rather than being quietly re-read as support for the new view.
+ */
+function stanceOf(rating: string | null): 'bullish' | 'bearish' | 'neutral' {
+  if (rating === 'buy' || rating === 'strong_buy') return 'bullish';
+  if (rating === 'sell' || rating === 'strong_sell') return 'bearish';
+  return 'neutral';
 }

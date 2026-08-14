@@ -37,6 +37,19 @@ export class AiConfigProvider {
 
   public readonly ragTopK: number;
 
+  public readonly convictionThreshold: number;
+  public readonly minIndependentSources: number;
+  public readonly minCitations: number;
+  public readonly corroborationWindowHours: number;
+  public readonly corroborationHalfLifeHours: number;
+  public readonly verdictMaxArticles: number;
+  public readonly calibrationMinSamples: number;
+  public readonly calibrationLookbackDays: number;
+
+  public readonly digestMaxArticles: number;
+  public readonly digestMaxRanked: number;
+  public readonly digestPredictions: boolean;
+
   constructor(private readonly config: ConfigService<Env, true>) {
     this.apiKey = this.config.get('OPENAI_API_KEY', { infer: true });
     this.enabled =
@@ -88,5 +101,41 @@ export class AiConfigProvider {
     });
 
     this.ragTopK = this.config.get('AI_RAG_TOP_K', { infer: true });
+
+    this.convictionThreshold = this.config.get('AI_CONVICTION_THRESHOLD', {
+      infer: true,
+    });
+    this.minIndependentSources = this.config.get('AI_MIN_INDEPENDENT_SOURCES', {
+      infer: true,
+    });
+    this.minCitations = this.config.get('AI_MIN_CITATIONS', { infer: true });
+    this.corroborationWindowHours = this.config.get(
+      'AI_CORROBORATION_WINDOW_HOURS',
+      { infer: true },
+    );
+    this.corroborationHalfLifeHours = this.config.get(
+      'AI_CORROBORATION_HALF_LIFE_HOURS',
+      { infer: true },
+    );
+    this.verdictMaxArticles = this.config.get('AI_VERDICT_MAX_ARTICLES', {
+      infer: true,
+    });
+    this.calibrationMinSamples = this.config.get('AI_CALIBRATION_MIN_SAMPLES', {
+      infer: true,
+    });
+    this.calibrationLookbackDays = this.config.get(
+      'AI_CALIBRATION_LOOKBACK_DAYS',
+      { infer: true },
+    );
+
+    this.digestMaxArticles = this.config.get('AI_DIGEST_MAX_ARTICLES', {
+      infer: true,
+    });
+    this.digestMaxRanked = this.config.get('DIGEST_MAX_RANKED', {
+      infer: true,
+    });
+    this.digestPredictions = this.config.get('AI_DIGEST_PREDICTIONS', {
+      infer: true,
+    });
   }
 }

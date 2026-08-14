@@ -5,14 +5,12 @@ import { eq } from 'drizzle-orm';
 import { AiConfigProvider } from '@/config/ai.config';
 import { DATABASE_CLIENT_TOKEN, type DatabaseClient } from '@/db/db.module';
 import {
-  news as newsTable,
   recommendation as recommendationTable,
   sector as sectorTable,
-  source as sourceTable,
   ticker as tickerTable,
 } from '@/db/schema';
 import { BackfillService } from '@/discovery/backfill.service';
-import { formatAiAdmission } from '@/notifications/ai.formatter';
+import { formatAiVerdict } from '@/notifications/ai.formatter';
 import {
   AI_MESSAGE_JOB,
   ALERTS_QUEUE,
@@ -21,7 +19,6 @@ import {
 import { REDIS_CLIENT_TOKEN, type RedisClient } from '@/redis/redis.module';
 import { RuleService } from '@/rules/rule.service';
 import { SignalService } from '@/signals/signal.service';
-import { toBuyRating } from '@/signals/scoring';
 import { MarketStateService } from '@/state/market-state.service';
 import { UniverseService } from '@/universe/universe.service';
 import { EventService } from './event.service';
@@ -30,13 +27,7 @@ import {
   type ValidatedIntel,
   type ValidatedSymbol,
 } from './intel.validator';
-
-/** The article that justified an admission, for the announcement. */
-export interface AdmissionSource {
-  newsId: string;
-  headline: string;
-  publisher: string;
-}
+import { VerdictService, type VerdictOutcome } from './verdict.service';
 
 /** Two days, matching the FMP budget key's reasoning about rollover. */
 const DAILY_COUNTER_TTL_SECONDS = 2 * 24 * 60 * 60;
@@ -55,15 +46,20 @@ const CONVICTION_TTL_SECONDS = 24 * 60 * 60;
  * This is the one place in Artemis where a model's judgement, rather than a
  * threshold over market data, causes a write. `docs/PLAN.md` §4.5 says
  * deterministic rules decide; that invariant is deliberately relaxed here at the
- * user's direction, and three things keep the relaxation bounded:
+ * user's direction, and four things keep the relaxation bounded:
  *
  * 1. **The symbol is already proven to exist.** `validateIntel` dropped anything
  *    absent from the generated ticker universe before this service is reached, so
  *    no hallucinated ticker can arrive.
- * 2. **`ticker.score` is untouched.** The AI writes `ai_score` / `ai_rating`; the
+ * 2. **One article is never enough.** A reading only makes a symbol a
+ *    *candidate*. Admission requires a corroborated verdict — several
+ *    independent stories, citations checked against the articles the model was
+ *    actually shown, and a composite conviction over the threshold. See
+ *    `VerdictService`.
+ * 3. **`ticker.score` is untouched.** The AI writes `ai_score` / `ai_rating`; the
  *    deterministic scorer keeps sole ownership of `score`, which is what the
  *    alert gate and the future decision engine read.
- * 3. **Volume is capped.** Per-pass and per-day ceilings mean a chatty news cycle
+ * 4. **Volume is capped.** Per-pass and per-day ceilings mean a chatty news cycle
  *    cannot enrol a hundred symbols, in the same spirit as
  *    `MAX_ADMISSIONS_PER_SCAN` in the deterministic discovery funnel.
  *
@@ -84,6 +80,7 @@ export class AiAdmissionService {
     private readonly rules: RuleService,
     private readonly signals: SignalService,
     private readonly events: EventService,
+    private readonly verdicts: VerdictService,
     private readonly config: AiConfigProvider,
   ) {}
 
@@ -93,12 +90,15 @@ export class AiAdmissionService {
   /**
    * Considers each primary symbol in a reading.
    *
+   * `isAdmissible` is now a pre-filter rather than the decision: it answers
+   * "is this worth a corroboration query and one model call", which is a much
+   * cheaper question than "should Artemis track this".
+   *
    * @returns the symbols admitted.
+   * @throws AiBudgetExhaustedError, so the caller can stop the whole pass
+   * rather than burning the remainder of the budget one symbol at a time.
    */
-  async review(
-    intel: ValidatedIntel,
-    source: AdmissionSource,
-  ): Promise<string[]> {
+  async review(intel: ValidatedIntel): Promise<string[]> {
     const admitted: string[] = [];
 
     for (const symbol of intel.symbols) {
@@ -106,11 +106,22 @@ export class AiAdmissionService {
         continue;
       }
 
+      // The cheap checks that do not need a verdict run first, so a symbol
+      // that could not be admitted anyway never costs a model call.
+      if (this.admittedThisPass >= this.config.maxAdmissionsPerScan) {
+        this.logger.debug(
+          `Per-pass admission cap (${this.config.maxAdmissionsPerScan}) reached`,
+        );
+        break;
+      }
+      if (await this.isTracked(symbol.symbol)) continue;
+
       try {
-        if (await this.admit(intel, symbol, source)) {
+        if (await this.admit(intel, symbol)) {
           admitted.push(symbol.symbol);
         }
       } catch (error) {
+        if ((error as Error).name === 'AiBudgetExhaustedError') throw error;
         this.logger.warn(
           `AI admission failed for ${symbol.symbol}: ${(error as Error).message}`,
         );
@@ -129,24 +140,37 @@ export class AiAdmissionService {
   private async admit(
     intel: ValidatedIntel,
     symbol: ValidatedSymbol,
-    source: AdmissionSource,
   ): Promise<boolean> {
-    if (this.admittedThisPass >= this.config.maxAdmissionsPerScan) {
-      this.logger.debug(
-        `Per-pass admission cap (${this.config.maxAdmissionsPerScan}) reached`,
+    const request = {
+      symbol: symbol.symbol,
+      name: symbol.name,
+      sectorSlug: intel.sector,
+      reason: `a ${intel.catalyst} article suggests this is worth tracking; decide whether Artemis should start following it`,
+      stance: symbol.direction,
+      deterministicScore: null,
+      previousAiScore: null,
+      previousAiRating: null,
+      source: 'admission' as const,
+    };
+
+    // The verdict, not the reading, is what admits. A single article makes a
+    // candidate; several independent ones that agree make a decision.
+    const outcome = await this.verdicts.judge(request);
+    if (!outcome) return false;
+    if (!outcome.accepted) return false;
+    if (outcome.verdict.stance !== 'bullish') {
+      this.logger.log(
+        `${symbol.symbol}: verdict came back ${outcome.verdict.stance}, not admitting`,
       );
       return false;
     }
 
-    if (await this.isTracked(symbol.symbol)) return false;
+    // Claimed last, after everything that could refuse: a slot spent on a
+    // symbol that was never admitted is a slot the next candidate cannot use.
     if (!(await this.claimDailySlot())) return false;
 
-    // The model's confidence is what it is confident about; the score is what
-    // Artemis stores. Mapping one to the other here — rather than asking the
-    // model for a 0-100 number it has no scale for — keeps `ai_score`
-    // comparable with the deterministic `score` it sits beside.
-    const aiScore = scoreFromConfidence(intel.confidence, intel.sentiment);
-    const aiRating = toBuyRating(aiScore);
+    const aiScore = outcome.verdict.aiScore;
+    const aiRating = outcome.verdict.rating;
     const sectorId = intel.sector ? await this.sectorId(intel.sector) : null;
 
     await this.db
@@ -165,7 +189,9 @@ export class AiAdmissionService {
         discoveredAt: new Date(),
         aiScore,
         aiRating,
-        aiConfidence: intel.confidence,
+        // The composite, not the model's self-report. What is stored should be
+        // the number the gate actually used.
+        aiConfidence: outcome.conviction.conviction,
         aiRatedAt: new Date(),
         isActive: true,
       })
@@ -206,53 +232,57 @@ export class AiAdmissionService {
       await this.signals.handleTriggers(symbol.symbol, 'news', triggered);
     }
 
-    await this.events.record({
+    const eventId = await this.events.record({
       kind: 'article_intel',
       symbol: symbol.symbol,
-      summary: intel.rationale,
+      summary: outcome.verdict.thesis,
       model: this.config.chatModel,
     });
 
-    await this.announce(intel, symbol, source, aiScore, aiRating);
+    await this.verdicts.recordForecast(request, outcome, eventId);
+    await this.announce(intel, symbol, outcome);
 
     this.logger.log(
-      `AI ADMITTED ${symbol.symbol} (${intel.catalyst}, confidence ${intel.confidence.toFixed(2)}, score ${aiScore.toFixed(0)})`,
+      `AI ADMITTED ${symbol.symbol} (${intel.catalyst}, conviction ${outcome.conviction.conviction.toFixed(2)}, score ${aiScore.toFixed(0)}, ${outcome.corroboration.independentSources} sources)`,
     );
     return true;
   }
 
+  /**
+   * The article that started this is deliberately not looked up here any more.
+   * The verdict's own citations are the provenance now, and they are checked
+   * against the evidence block — the triggering article is either among them
+   * or was not load-bearing.
+   */
   private async announce(
     intel: ValidatedIntel,
     symbol: ValidatedSymbol,
-    source: AdmissionSource,
-    aiScore: number,
-    aiRating: string,
+    outcome: VerdictOutcome,
   ): Promise<void> {
-    const [article] = await this.db
-      .select({ url: newsTable.url, publisher: sourceTable.name })
-      .from(newsTable)
-      .leftJoin(sourceTable, eq(newsTable.sourceId, sourceTable.id))
-      .where(eq(newsTable.id, source.newsId))
-      .limit(1);
-
-    const text = formatAiAdmission({
+    const text = formatAiVerdict({
+      kind: 'admission',
       symbol: symbol.symbol,
       name: symbol.name,
       sectorSlug: intel.sector,
-      catalyst: intel.catalyst,
-      confidence: intel.confidence,
-      aiScore,
-      aiRating,
-      rationale: intel.rationale,
-      themes: intel.themes.map((theme) => theme.label),
-      headline: source.headline,
-      url: article?.url ?? null,
-      publisher: article?.publisher ?? source.publisher,
+      stance: outcome.verdict.stance,
+      aiScore: outcome.verdict.aiScore,
+      rating: outcome.verdict.rating,
+      conviction: outcome.conviction.conviction,
+      expectedMovePercent: outcome.verdict.expectedMovePercent,
+      horizonDays: outcome.verdict.horizonDays,
+      thesis: outcome.verdict.thesis,
+      keyRisk: outcome.verdict.keyRisk,
+      independentSources: outcome.corroboration.independentSources,
+      publishers: outcome.corroboration.publishers,
+      citations: outcome.verdict.supporting,
+      calibration: outcome.calibration,
+      minimumSamples: this.config.calibrationMinSamples,
     });
 
     // Through the alerts queue, so the single Telegram rate limiter in
-    // `AlertProcessor` governs this message like every other one.
-    await this.alerts.add(AI_MESSAGE_JOB, { text });
+    // `AlertProcessor` governs this message like every other one, and the
+    // symbol lets the global notify cooldown key on it.
+    await this.alerts.add(AI_MESSAGE_JOB, { text, symbol: symbol.symbol });
   }
 
   private async isTracked(symbol: string): Promise<boolean> {
@@ -293,24 +323,4 @@ export class AiAdmissionService {
       .limit(1);
     return row?.id ?? null;
   }
-}
-
-/**
- * Maps a reading onto the same 0-100 scale `ticker.score` uses.
- *
- * Confidence sets the magnitude and sentiment sets the direction, so a
- * confidently bad article scores low rather than high. 50 remains "no opinion",
- * matching `computeScore`, which means the two columns can be compared directly
- * — and that comparison is what triggers a re-rate.
- *
- * Exported for the spec: this is a judgement call, not a fitted parameter, and
- * it should be readable as one.
- */
-export function scoreFromConfidence(
-  confidence: number,
-  sentiment: number,
-): number {
-  const magnitude = Math.min(1, Math.max(0, confidence));
-  const direction = Math.min(1, Math.max(-1, sentiment));
-  return 50 + 50 * magnitude * direction;
 }

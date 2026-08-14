@@ -84,20 +84,7 @@ export const articleIntelBatchSchema = z.object({
 
 export type ArticleIntelBatch = z.infer<typeof articleIntelBatchSchema>;
 
-/**
- * The model's revised opinion of a ticker.
- *
- * `changed` is the model's own claim and is never trusted on its own — the
- * caller compares the scores and applies its own threshold before announcing
- * anything. It is asked for because a model that has to state whether its view
- * moved gives a more stable score than one that only emits a number.
- */
-export const rerateSchema = z.object({
-  aiScore: z.number().min(0).max(100),
-  rating: z.enum(['strong_sell', 'sell', 'hold', 'buy', 'strong_buy']),
-  confidence: z.number().min(0).max(1),
-  changed: z.boolean(),
-  thesis: z.string().min(1).max(600),
-});
-
-export type Rerate = z.infer<typeof rerateSchema>;
+// The re-rating schema that used to live here has been superseded by
+// `verdict.schema.ts`. Admission and re-rating now ask the same question and
+// must clear the same bar, so they share one schema rather than having a
+// second, laxer one that could admit on evidence the first would refuse.

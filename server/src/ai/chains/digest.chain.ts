@@ -15,7 +15,7 @@ const SYSTEM_PROMPT = `You write one short paragraph explaining a trading signal
 
 You are given a factual description of the signal and, when they exist, summaries of similar past events for the same stock.
 
-Write under 600 characters of plain prose. Say what happened, what the precedents suggest about what usually follows, and end with an explicit confidence percentage in the form "Confidence: NN%".
+Write under 320 characters of plain prose. Say what happened, what the precedents suggest about what usually follows, and end with an explicit confidence percentage in the form "Confidence: NN%".
 
 Rules:
 - Explain and contextualise. Never instruct — no "buy", "sell", "consider a position".

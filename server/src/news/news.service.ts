@@ -8,6 +8,7 @@ import {
   tickerNews as tickerNewsTable,
 } from '@/db/schema';
 import { MarketStateService } from '@/state/market-state.service';
+import { headlineFingerprint } from './headline-fingerprint';
 import { extractSymbols } from './symbol-extractor';
 import { TickerUniverseService } from './ticker-universe.service';
 
@@ -128,6 +129,7 @@ export class NewsService {
         sourceId,
         publishedAt: new Date(article.publishedAt),
         sentimentScore: article.sentimentScore,
+        headlineFingerprint: headlineFingerprint(article.headline),
       })
       .onConflictDoNothing({ target: newsTable.externalId })
       .returning({ id: newsTable.id });

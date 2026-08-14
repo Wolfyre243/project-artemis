@@ -11,6 +11,7 @@ import {
 } from '@/db/schema';
 import { AiConfigProvider } from '@/config/ai.config';
 import { DiscoveryConfigProvider } from '@/config/discovery.config';
+import { NotificationConfigProvider } from '@/config/notification.config';
 import { SectorService } from '@/discovery/sector.service';
 import { sectorRelativeScore } from '@/discovery/discovery.filter';
 import { computeScore, toBuyRating } from './scoring';
@@ -54,6 +55,7 @@ export class SignalService {
     private readonly sectors: SectorService,
     private readonly discovery: DiscoveryConfigProvider,
     private readonly ai: AiConfigProvider,
+    private readonly notifications: NotificationConfigProvider,
     @InjectQueue(ALERTS_QUEUE) private readonly alerts: Queue<TemplateAlertJob>,
     @InjectQueue(AI_DIGEST_QUEUE) private readonly aiDigest: Queue<AiDigestJob>,
   ) {}
@@ -147,6 +149,13 @@ export class SignalService {
    * (`queue.module.ts`). The digest worker already falls back to the template on
    * any failure, so retrying the LLM twice more only spends money to reach the
    * same fallback later.
+   *
+   * Under the default `ALERT_TEMPLATE_MODE=digest`, a `template`-tier signal
+   * enqueues nothing at all. Nothing is lost by that: the row is already
+   * written, the score is already updated, and the digest reads both. The
+   * cooldown gate is keyed per (symbol, rule) and cannot see the other rules,
+   * so five rules tripping on one symbol used to be five messages about one
+   * event.
    */
   private async dispatchAlert(
     tier: RuleDefinition['tier'],
@@ -160,6 +169,8 @@ export class SignalService {
       );
       return;
     }
+
+    if (this.notifications.templateMode === 'digest') return;
 
     await this.alerts.add(
       TEMPLATE_ALERT_JOB,

@@ -39,6 +39,15 @@ export const ARTICLE_INTEL_JOB = 'article-intel';
 export const THEME_SCAN_JOB = 'theme-scan';
 export const TICKER_RERATE_JOB = 'ticker-rerate';
 
+/**
+ * An AI-written digest of one time window.
+ *
+ * Shares `AI_DIGEST_QUEUE` with the per-signal digest because both are LLM
+ * calls under the same concurrency limit and the same cost budget, and both
+ * fall back to a deterministic message on failure.
+ */
+export const WINDOW_DIGEST_JOB = 'window-digest';
+
 export interface TemplateAlertJob {
   signalId: string;
 }
@@ -46,10 +55,36 @@ export interface TemplateAlertJob {
 export interface AiMessageJob {
   /** Already-escaped MarkdownV2. The worker only forwards it. */
   text: string;
+  /**
+   * The symbol this message is about, when it is about one.
+   *
+   * Present so the global per-symbol notify cooldown can key on it. Absent for
+   * market-wide messages — a theme scan naming eight symbols is about none of
+   * them in particular and must not be suppressed by any one of their
+   * cooldowns.
+   */
+  symbol?: string;
 }
 
 export interface AiDigestJob {
   signalId: string;
+}
+
+export interface DigestJob {
+  /**
+   * Render the deterministic digest without offering it to the AI layer first.
+   *
+   * Set only by the AI window-digest worker when its own attempt failed —
+   * without it the two workers would hand the same window back and forth.
+   */
+  force?: boolean;
+}
+
+export interface WindowDigestJob {
+  kind: 'interval' | 'hourly';
+  /** Epoch milliseconds; the window the digest covers. */
+  since: number;
+  until: number;
 }
 
 export interface ArticleIntelJob {

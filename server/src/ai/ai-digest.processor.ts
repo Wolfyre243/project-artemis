@@ -18,10 +18,16 @@ import {
   AI_DIGEST_QUEUE,
   AI_MESSAGE_JOB,
   ALERTS_QUEUE,
+  DIGEST_JOB,
+  DIGEST_QUEUE,
+  HOURLY_DIGEST_JOB,
   TEMPLATE_ALERT_JOB,
+  WINDOW_DIGEST_JOB,
   type AiDigestJob,
   type AiMessageJob,
+  type DigestJob,
   type TemplateAlertJob,
+  type WindowDigestJob,
 } from '@/queue/queue.constants';
 import { MarketStateService } from '@/state/market-state.service';
 import { AiBudgetService } from './ai-budget.service';
@@ -30,6 +36,7 @@ import { renderDigestPrompt, writeDigest } from './chains/digest.chain';
 import { EventService } from './event.service';
 import { buildEventText } from './event-text';
 import { DIGEST_MODEL_TOKEN, type ChatModel } from './llm.provider';
+import { WindowDigestService } from './window-digest.service';
 
 /** The signal, joined with the context both alert paths render. */
 interface SignalContext {
@@ -81,13 +88,20 @@ export class AiDigestProcessor extends WorkerHost {
     private readonly state: MarketStateService,
     private readonly events: EventService,
     private readonly budget: AiBudgetService,
+    private readonly windowDigests: WindowDigestService,
+    @InjectQueue(DIGEST_QUEUE) private readonly digests: Queue<DigestJob>,
     private readonly config: AiConfigProvider,
   ) {
     super();
   }
 
-  async process(job: Job<AiDigestJob>): Promise<void> {
-    const { signalId } = job.data;
+  async process(job: Job<AiDigestJob | WindowDigestJob>): Promise<void> {
+    if (job.name === WINDOW_DIGEST_JOB) {
+      await this.sendWindowDigest(job.data as WindowDigestJob);
+      return;
+    }
+
+    const { signalId } = job.data as AiDigestJob;
 
     const row = await this.loadSignal(signalId);
     if (!row) {
@@ -106,6 +120,28 @@ export class AiDigestProcessor extends WorkerHost {
         TEMPLATE_ALERT_JOB,
         { signalId },
         { jobId: `fallback-${signalId}` },
+      );
+    }
+  }
+
+  /**
+   * The AI-written periodic digest, with the same never-drop contract.
+   *
+   * On any failure the window goes back to `DigestProcessor` with `force`, so
+   * it renders deterministically rather than being lost. A digest that only
+   * arrives when the LLM is healthy is not a digest.
+   */
+  private async sendWindowDigest(job: WindowDigestJob): Promise<void> {
+    try {
+      await this.windowDigests.send(job);
+    } catch (error) {
+      this.logger.warn(
+        `AI ${job.kind} digest failed, sending the template instead: ${(error as Error).message}`,
+      );
+      await this.digests.add(
+        job.kind === 'hourly' ? HOURLY_DIGEST_JOB : DIGEST_JOB,
+        { force: true },
+        { attempts: 1 },
       );
     }
   }
@@ -156,6 +192,7 @@ export class AiDigestProcessor extends WorkerHost {
     );
 
     await this.alerts.add(AI_MESSAGE_JOB, {
+      symbol: row.symbol,
       text: formatAiDigest({
         symbol: row.symbol,
         ruleName: row.ruleName,
@@ -170,17 +207,28 @@ export class AiDigestProcessor extends WorkerHost {
     // Written last and on the success path only. The corpus is what future
     // digests retrieve from, so a failed generation must not leave a memory of
     // an event that was never explained.
-    await this.events.record(
-      {
-        kind: 'signal_digest',
-        symbol: row.symbol,
-        summary: digest,
-        model: this.config.digestModel,
-        signalId,
-        occurredAt: row.triggeredAt,
-      },
-      embedding,
-    );
+    //
+    // Swallowed separately from everything above it: this runs *after* the
+    // message has already been queued, so letting it reach the caller's catch
+    // would send a template alert for a signal the reader has already had a
+    // digest about.
+    try {
+      await this.events.record(
+        {
+          kind: 'signal_digest',
+          symbol: row.symbol,
+          summary: digest,
+          model: this.config.digestModel,
+          signalId,
+          occurredAt: row.triggeredAt,
+        },
+        embedding,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Digest sent but not remembered for ${row.symbol}: ${(error as Error).message}`,
+      );
+    }
 
     this.logger.log(
       `AI digest sent for ${row.symbol} "${row.ruleName}" ` +

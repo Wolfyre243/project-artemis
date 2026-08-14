@@ -24,6 +24,7 @@ const key = {
   news: (symbol: string) => `win:${symbol}:news`,
   mentions: (symbol: string) => `mentions:${symbol}`,
   cooldown: (symbol: string, ruleId: string) => `cooldown:${symbol}:${ruleId}`,
+  notify: (symbol: string) => `notify:${symbol}`,
   articleDedup: (externalId: string) => `dedup:news:${externalId}`,
   headlineDedup: (fingerprint: string) => `dedup:headline:${fingerprint}`,
   aiConviction: (symbol: string) => `ai:conviction:${symbol}`,
@@ -253,6 +254,30 @@ export class MarketStateService {
   ): Promise<boolean> {
     const result = await this.redis.set(
       key.cooldown(symbol, ruleId),
+      '1',
+      'EX',
+      cooldownSeconds,
+      'NX',
+    );
+    return result === 'OK';
+  }
+
+  /**
+   * Claims the right to send a Telegram message about a symbol.
+   *
+   * A floor under everything, sitting below the per-rule cooldown rather than
+   * beside it. The per-rule gate can only see its own rule, so a single event
+   * that trips five rules clears five separate cooldowns and produces five
+   * messages about one thing. This one is keyed on the symbol alone.
+   *
+   * Same `SET NX EX` shape and the same reason: two workers must not both
+   * observe an empty key.
+   *
+   * @returns true when the caller may send.
+   */
+  async claimNotify(symbol: string, cooldownSeconds: number): Promise<boolean> {
+    const result = await this.redis.set(
+      key.notify(symbol),
       '1',
       'EX',
       cooldownSeconds,

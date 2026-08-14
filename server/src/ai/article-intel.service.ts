@@ -148,7 +148,7 @@ export class ArticleIntelService {
       const intelId = await this.persist(article.newsId, validated);
       if (!intelId) continue;
 
-      admitted.push(...(await this.admission.review(validated, article)));
+      admitted.push(...(await this.admission.review(validated)));
     }
 
     return admitted;

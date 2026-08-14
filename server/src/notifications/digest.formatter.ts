@@ -68,6 +68,8 @@ export interface HourlyDigestData {
   signalCount: number;
   recommendations: DigestRecommendation[];
   articleCount: number;
+  /** Movers listed before the block truncates. */
+  maxMoves: number;
 }
 
 const DIRECTION_MARK: Record<SignalDirection, string> = {
@@ -77,25 +79,25 @@ const DIRECTION_MARK: Record<SignalDirection, string> = {
 };
 
 /**
- * The 5-minute digest.
+ * The short interval digest, in its deterministic form.
  *
- * @returns null when nothing happened — a channel that pings every five minutes
- * with "no activity" trains its readers to ignore it.
+ * This is the fallback the AI digest degrades to; the AI layer renders the
+ * same window when it is available. Kept because a digest that only arrives
+ * when the LLM is healthy is not a digest.
+ *
+ * @returns null when nothing happened. Article count alone no longer counts as
+ * something happening: the feed always has articles in it, so gating on that
+ * meant the digest fired every interval regardless, which is exactly what
+ * trains readers to ignore a channel.
  */
 export function formatFiveMinuteDigest(
   data: FiveMinuteDigestData,
 ): string | null {
   const { signals, recommendations, headlines, articleCount } = data;
 
-  if (
-    signals.length === 0 &&
-    recommendations.length === 0 &&
-    articleCount === 0
-  ) {
-    return null;
-  }
+  if (signals.length === 0 && recommendations.length === 0) return null;
 
-  const lines = ['*Artemis digest* — last 5 minutes', ''];
+  const lines = ['*Artemis digest*', ''];
 
   if (signals.length > 0) {
     lines.push(`*Signals \\(${signals.length}\\)*`);
@@ -143,8 +145,14 @@ export function formatHourlyDigest(data: HourlyDigestData): string | null {
 
   if (moves.length > 0) {
     lines.push('*Price movement — last hour*');
-    for (const move of moves) {
+    // `moves` arrives sorted by absolute change, so truncating keeps the ones
+    // worth reading. Printing one line per symbol that happened to have a bar
+    // made this the longest message the system sent, most of it noise.
+    for (const move of moves.slice(0, data.maxMoves)) {
       lines.push(formatMove(move));
+    }
+    if (moves.length > data.maxMoves) {
+      lines.push(`_\\+${moves.length - data.maxMoves} more_`);
     }
     lines.push('');
   }

@@ -1,9 +1,9 @@
 import {
-  formatAiAdmission,
   formatAiDigest,
-  formatAiRerate,
   formatAiTheme,
-  type AiAdmissionInput,
+  formatAiVerdict,
+  formatWindowDigest,
+  type AiVerdictInput,
 } from './ai.formatter';
 
 /**
@@ -11,116 +11,130 @@ import {
  * character is left unescaped, so the assertions here are mostly about escaping
  * rather than about wording.
  */
-const admission = (
-  overrides: Partial<AiAdmissionInput> = {},
-): AiAdmissionInput => ({
+const verdict = (overrides: Partial<AiVerdictInput> = {}): AiVerdictInput => ({
+  kind: 'admission',
   symbol: 'VRT',
   name: 'Vertiv Holdings Co',
   sectorSlug: 'industrials',
-  catalyst: 'contract',
-  confidence: 0.82,
+  stance: 'bullish',
   aiScore: 78,
-  aiRating: 'buy',
-  rationale: 'Won a multi-year cooling contract with a hyperscaler.',
-  themes: ['data centre buildout'],
-  headline: 'Vertiv lands hyperscaler cooling deal',
-  url: 'https://example.com/news/vertiv-deal',
-  publisher: 'Reuters',
+  rating: 'buy',
+  conviction: 0.84,
+  expectedMovePercent: 4.2,
+  horizonDays: 5,
+  thesis: 'Won a multi-year cooling contract with a hyperscaler.',
+  keyRisk: 'The order could be a reallocation rather than new capacity.',
+  independentSources: 3,
+  publishers: ['Reuters', 'Bloomberg', 'CNBC'],
+  citations: [
+    {
+      headline: 'Vertiv lands hyperscaler cooling deal',
+      publisher: 'Reuters',
+      url: 'https://example.com/news/vertiv-deal',
+      claim: 'Names the contract and its size.',
+    },
+  ],
+  calibration: { samples: 41, directionalHitRate: 0.63 },
+  minimumSamples: 20,
   ...overrides,
 });
 
 describe('ai formatter', () => {
-  describe('formatAiAdmission', () => {
-    it('leads with the symbol and says the AI is now tracking it', () => {
-      // The system started following a stock on its own, so the message has to
-      // say that plainly rather than looking like an ordinary alert.
-      expect(formatAiAdmission(admission())).toContain('AI TRACKING* VRT');
+  describe('formatAiVerdict', () => {
+    it('leads with the symbol, the rating and the conviction', () => {
+      // The whole point of the rewrite: a reader should get the call, its size
+      // and what it rests on without scrolling.
+      const message = formatAiVerdict(verdict());
+
+      expect(message).toContain('*VRT*');
+      expect(message).toContain('84%');
+      expect(message).toContain('78/100');
     });
 
-    it('shows the confidence as a percentage', () => {
-      expect(formatAiAdmission(admission())).toContain('82%');
+    it('escapes every reserved character in the expected move', () => {
+      // `+`, `.` and `%` are all reserved; one unescaped one is a 400.
+      const message = formatAiVerdict(verdict());
+
+      expect(message).toContain('Expected \\+4\\.2% over 5d\\.');
     });
 
-    it('carries the catalyst, sector, theme and rationale', () => {
-      const message = formatAiAdmission(admission());
-      expect(message).toContain('contract');
-      expect(message).toContain('industrials');
-      expect(message).toContain('data centre buildout');
-      expect(message).toContain('cooling contract');
+    it('omits the expected move when the model would not commit to one', () => {
+      const message = formatAiVerdict(verdict({ expectedMovePercent: null }));
+
+      expect(message).not.toContain('Expected');
     });
 
-    it('links the article it read', () => {
-      expect(formatAiAdmission(admission())).toContain(
-        '](https://example.com/news/vertiv-deal)',
+    it('names the number of independent sources, not the article count', () => {
+      const message = formatAiVerdict(verdict());
+
+      expect(message).toContain('3 independent sources');
+      expect(message).toContain('Reuters, Bloomberg, CNBC');
+    });
+
+    it('links each citation behind its publisher', () => {
+      const message = formatAiVerdict(verdict());
+
+      expect(message).toContain(
+        '[Reuters](https://example.com/news/vertiv-deal)',
       );
     });
 
-    it('still renders the headline when there is no link', () => {
-      const message = formatAiAdmission(admission({ url: null }));
-      expect(message).toContain('Vertiv lands hyperscaler cooling deal');
+    it('falls back to plain text for a citation with no url', () => {
+      const message = formatAiVerdict(
+        verdict({
+          citations: [
+            {
+              headline: 'Vertiv lands hyperscaler cooling deal',
+              publisher: 'Reuters',
+              url: null,
+              claim: 'Names the contract.',
+            },
+          ],
+        }),
+      );
+
+      expect(message).toContain('Reuters');
       expect(message).not.toContain('](');
     });
 
-    it('escapes reserved characters in the rationale', () => {
-      const message = formatAiAdmission(
-        admission({ rationale: 'Revenue up 12.5% (guidance raised).' }),
+    it('prints the track record once there are enough graded forecasts', () => {
+      const message = formatAiVerdict(verdict());
+
+      expect(message).toContain('63% directional');
+      expect(message).toContain('n\\=41');
+    });
+
+    it('omits the track record below the sample floor', () => {
+      // A hit rate over four forecasts is noise; printing it would claim an
+      // accuracy the system has not measured.
+      const message = formatAiVerdict(
+        verdict({ calibration: { samples: 4, directionalHitRate: 0.75 } }),
       );
-      expect(message).toContain('12\\.5%');
-      expect(message).toContain('\\(guidance raised\\)');
+
+      expect(message).not.toContain('Track record');
+    });
+
+    it('omits it too when nothing has been graded at all', () => {
+      const message = formatAiVerdict(
+        verdict({ calibration: { samples: 0, directionalHitRate: null } }),
+      );
+
+      expect(message).not.toContain('Track record');
+      expect(message).not.toContain('null');
+    });
+
+    it('shows the previous score on a re-rate', () => {
+      const message = formatAiVerdict(
+        verdict({ kind: 'rerate', previousScore: 45, aiScore: 72 }),
+      );
+
+      expect(message).toContain('45 → 72/100');
     });
 
     it('escapes a hyphenated company name', () => {
-      const message = formatAiAdmission(admission({ name: 'Acme-Beta Corp' }));
+      const message = formatAiVerdict(verdict({ name: 'Acme-Beta Corp' }));
+
       expect(message).toContain('Acme\\-Beta Corp');
-    });
-
-    it('omits the sector line when the symbol is unclassified', () => {
-      expect(formatAiAdmission(admission({ sectorSlug: null }))).not.toContain(
-        'Sector',
-      );
-    });
-
-    it('renders the underlying score even at the admission floor', () => {
-      expect(
-        formatAiAdmission(admission({ confidence: 0.6, aiScore: 60 })),
-      ).toContain('60/100');
-    });
-  });
-
-  describe('formatAiRerate', () => {
-    it('shows the move from the old rating to the new one', () => {
-      const message = formatAiRerate({
-        symbol: 'NVDA',
-        previousScore: 78,
-        previousRating: 'buy',
-        aiScore: 45,
-        aiRating: 'sell',
-        confidence: 0.7,
-        deterministicScore: 41,
-        thesis: 'Guidance cut removes the data-centre premium.',
-        trigger: 'a material catalyst was reported',
-      });
-
-      expect(message).toContain('AI RATING UPDATE* NVDA');
-      expect(message).toContain('78/100 \\(buy\\) → 45/100');
-      expect(message).toContain('41/100');
-    });
-
-    it('reads sensibly for a first rating with no previous score', () => {
-      const message = formatAiRerate({
-        symbol: 'AMD',
-        previousScore: null,
-        previousRating: null,
-        aiScore: 72,
-        aiRating: 'buy',
-        confidence: 0.6,
-        deterministicScore: null,
-        thesis: 'Accelerator share gains.',
-        trigger: 'rule score diverged from the AI rating',
-      });
-
-      expect(message).toContain('n/a');
-      expect(message).not.toContain('undefined');
     });
   });
 
@@ -191,6 +205,92 @@ describe('ai formatter', () => {
 
       expect(message).toContain('none on record');
       expect(message).not.toContain('Score');
+    });
+  });
+
+  describe('formatWindowDigest', () => {
+    const window = {
+      kind: 'hourly' as const,
+      since: new Date('2026-08-14T18:00:00.000Z'),
+      until: new Date('2026-08-14T19:00:00.000Z'),
+      summary: 'Cooling names led after a contract award [0].',
+      ranked: [
+        {
+          headline: 'Vertiv lands hyperscaler cooling deal',
+          publisher: 'Reuters',
+          url: 'https://example.com/0',
+          why: 'Confirms the order and its size.',
+          symbols: ['VRT'],
+        },
+      ],
+      predictions: [
+        {
+          symbol: 'NVDA',
+          stance: 'bullish',
+          expectedMovePercent: 3.5,
+          horizonDays: 5,
+          conviction: 0.86,
+          reasoning: 'Accelerator demand read-through.',
+        },
+      ],
+      signalCount: 12,
+      articleCount: 47,
+      recommendationCount: 2,
+    };
+
+    it('leads with the window in exchange time', () => {
+      const message = formatWindowDigest(window);
+
+      expect(message).toContain('*Artemis hourly*');
+      expect(message).toContain('ET');
+    });
+
+    it('links each ranked article behind its publisher', () => {
+      const message = formatWindowDigest(window);
+
+      expect(message).toContain('*What mattered*');
+      expect(message).toContain('[Reuters](https://example.com/0)');
+      expect(message).toContain('*VRT*');
+    });
+
+    it('prints predictions with their conviction', () => {
+      const message = formatWindowDigest(window);
+
+      expect(message).toContain('*Where this is headed*');
+      expect(message).toContain('🟢 *NVDA*');
+      expect(message).toContain('\\+3\\.5% over 5d');
+      expect(message).toContain('86%');
+    });
+
+    it('omits the predictions block entirely when none survived the gate', () => {
+      // Below the conviction bar a call is dropped, not softened into a hedge.
+      const message = formatWindowDigest({ ...window, predictions: [] });
+
+      expect(message).not.toContain('Where this is headed');
+    });
+
+    it('omits the ranked block on a window where nothing mattered', () => {
+      const message = formatWindowDigest({
+        ...window,
+        ranked: [],
+        predictions: [],
+      });
+
+      expect(message).not.toContain('What mattered');
+      expect(message).toContain('Cooling names led');
+    });
+
+    it('escapes the tally line', () => {
+      const message = formatWindowDigest(window);
+
+      expect(message).toContain('12 signal\\(s\\)');
+      expect(message).toContain('47 article\\(s\\)');
+    });
+
+    it('names the interval digest differently from the hourly one', () => {
+      const message = formatWindowDigest({ ...window, kind: 'interval' });
+
+      expect(message).toContain('*Artemis digest*');
     });
   });
 });

@@ -1,47 +1,39 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
-import { Inject, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
-import { and, desc, eq, gte, inArray } from 'drizzle-orm';
-import { DATABASE_CLIENT_TOKEN, type DatabaseClient } from '@/db/db.module';
+import { AiConfigProvider } from '@/config/ai.config';
+import { NotificationConfigProvider } from '@/config/notification.config';
 import {
-  bar as barTable,
-  news as newsTable,
-  recommendation as recommendationTable,
-  rule as ruleTable,
-  signal as signalTable,
-  source as sourceTable,
-  tickerNews as tickerNewsTable,
-} from '@/db/schema';
-import {
+  AI_DIGEST_QUEUE,
   DIGEST_JOB,
   DIGEST_QUEUE,
   HOURLY_DIGEST_JOB,
+  WINDOW_DIGEST_JOB,
+  type DigestJob,
+  type WindowDigestJob,
 } from '@/queue/queue.constants';
-import { percentChange } from '@/rules/indicators';
-import {
-  formatFiveMinuteDigest,
-  formatHourlyDigest,
-  type DigestHeadline,
-  type DigestRecommendation,
-  type PriceMove,
-} from './digest.formatter';
+import { DigestRepository } from './digest.repository';
+import { formatFiveMinuteDigest, formatHourlyDigest } from './digest.formatter';
 import { TelegramService } from './telegram.service';
 
-const FIVE_MINUTES_MS = 5 * 60_000;
 const ONE_HOUR_MS = 60 * 60_000;
 
-const SCHEDULERS = {
-  [DIGEST_JOB]: { id: 'digest-every-5m', every: FIVE_MINUTES_MS },
-  [HOURLY_DIGEST_JOB]: { id: 'digest-every-1h', every: ONE_HOUR_MS },
-};
+/** The scheduler the 5-minute digest used to run on, removed at bootstrap. */
+const LEGACY_INTERVAL_SCHEDULER = 'digest-every-5m';
+const HOURLY_SCHEDULER = 'digest-every-1h';
 
-/** How many headlines each digest shows. */
-const FIVE_MINUTE_HEADLINES = 5;
+/** How many headlines each template digest shows. */
+const INTERVAL_HEADLINES = 5;
 const HOURLY_HEADLINES = 8;
 
 /**
- * Periodic summaries so the channel stays informative between individual alerts
- * (`docs/PLAN.md` §3).
+ * Periodic summaries so the channel stays informative between individual
+ * alerts (`docs/PLAN.md` §3).
+ *
+ * This worker owns *gathering* the window. Rendering it is either the AI
+ * layer's job or, when AI is off or has failed, the deterministic formatters
+ * below. The AI path is reached by queue name rather than by an import, so the
+ * AI module stays one-directional.
  *
  * Both digests are repeatable queue jobs rather than plain crons, so they
  * inherit the queue's retry and concurrency behaviour, and they share one queue
@@ -55,43 +47,78 @@ export class DigestProcessor
   private readonly logger = new Logger(DigestProcessor.name);
 
   constructor(
-    @Inject(DATABASE_CLIENT_TOKEN) private readonly db: DatabaseClient,
+    private readonly repository: DigestRepository,
     private readonly telegram: TelegramService,
-    @InjectQueue(DIGEST_QUEUE) private readonly queue: Queue,
+    private readonly config: NotificationConfigProvider,
+    private readonly ai: AiConfigProvider,
+    @InjectQueue(DIGEST_QUEUE) private readonly queue: Queue<DigestJob>,
+    @InjectQueue(AI_DIGEST_QUEUE)
+    private readonly aiDigest: Queue<WindowDigestJob>,
   ) {
     super();
   }
 
   async onApplicationBootstrap(): Promise<void> {
+    const intervalMs = this.config.digestIntervalMinutes * 60_000;
+
+    // A repeatable scheduler lives in Redis, not in this code: changing the
+    // cadence adds a second scheduler rather than moving the first, so the old
+    // one has to be removed by name or the retired 5-minute digest keeps
+    // firing after the deploy.
+    await this.queue.removeJobScheduler(LEGACY_INTERVAL_SCHEDULER);
+
     // Idempotent: re-registering the same scheduler id updates it rather than
     // creating a second one, so restarts do not multiply the digests.
-    for (const [name, scheduler] of Object.entries(SCHEDULERS)) {
-      await this.queue.upsertJobScheduler(
-        scheduler.id,
-        { every: scheduler.every },
-        { name },
-      );
-    }
-    this.logger.log('Digests scheduled: every 5 minutes and hourly');
+    await this.queue.upsertJobScheduler(
+      `digest-every-${this.config.digestIntervalMinutes}m`,
+      { every: intervalMs },
+      { name: DIGEST_JOB },
+    );
+    await this.queue.upsertJobScheduler(
+      HOURLY_SCHEDULER,
+      { every: ONE_HOUR_MS },
+      { name: HOURLY_DIGEST_JOB },
+    );
+
+    this.logger.log(
+      `Digests scheduled: every ${this.config.digestIntervalMinutes} minutes and hourly`,
+    );
   }
 
-  async process(job: Job): Promise<void> {
-    if (job.name === HOURLY_DIGEST_JOB) {
-      await this.sendHourly();
+  async process(job: Job<DigestJob>): Promise<void> {
+    const hourly = job.name === HOURLY_DIGEST_JOB;
+    const windowMs = hourly
+      ? ONE_HOUR_MS
+      : this.config.digestIntervalMinutes * 60_000;
+    const until = new Date();
+    const since = new Date(until.getTime() - windowMs);
+
+    // `force` is how the AI worker asks for the template render after its own
+    // attempt failed. Without it the two would hand the window back and forth.
+    if (this.ai.enabled && !job.data?.force) {
+      await this.aiDigest.add(
+        WINDOW_DIGEST_JOB,
+        {
+          kind: hourly ? 'hourly' : 'interval',
+          since: since.getTime(),
+          until: until.getTime(),
+        },
+        { attempts: 1 },
+      );
       return;
     }
-    await this.sendFiveMinute();
+
+    if (hourly) await this.sendHourly(since);
+    else await this.sendInterval(since);
   }
 
-  private async sendFiveMinute(): Promise<void> {
-    const since = new Date(Date.now() - FIVE_MINUTES_MS);
-
+  private async sendInterval(since: Date): Promise<void> {
     const [signals, recommendations, headlines, articleCount] =
       await Promise.all([
-        this.recentSignals(since),
-        this.recentRecommendations(since),
-        this.recentHeadlines(since, FIVE_MINUTE_HEADLINES),
-        this.countArticles(since),
+        this.repository.recentSignals(since),
+        this.repository.recentRecommendations(since),
+        this.repository.recentHeadlines(since, INTERVAL_HEADLINES),
+        this.repository.countArticles(since),
       ]);
 
     const message = formatFiveMinuteDigest({
@@ -108,16 +135,14 @@ export class DigestProcessor
     );
   }
 
-  private async sendHourly(): Promise<void> {
-    const since = new Date(Date.now() - ONE_HOUR_MS);
-
+  private async sendHourly(since: Date): Promise<void> {
     const [moves, headlines, signals, recommendations, articleCount] =
       await Promise.all([
-        this.priceMoves(since),
-        this.recentHeadlines(since, HOURLY_HEADLINES),
-        this.recentSignals(since),
-        this.recentRecommendations(since),
-        this.countArticles(since),
+        this.repository.priceMoves(since),
+        this.repository.recentHeadlines(since, HOURLY_HEADLINES),
+        this.repository.recentSignals(since),
+        this.repository.recentRecommendations(since),
+        this.repository.countArticles(since),
       ]);
 
     const message = formatHourlyDigest({
@@ -126,6 +151,7 @@ export class DigestProcessor
       signalCount: signals.length,
       recommendations,
       articleCount,
+      maxMoves: this.config.digestMaxMoves,
     });
     if (!message) return;
 
@@ -133,161 +159,5 @@ export class DigestProcessor
     this.logger.log(
       `Hourly digest sent: ${moves.length} mover(s), ${headlines.length} headline(s), ${signals.length} signal(s)`,
     );
-  }
-
-  /**
-   * Reconstructs each ticker's hour from its 1-minute bars: open of the first
-   * bar, close of the last, extremes and total volume across the window.
-   *
-   * Bars are the right source rather than the Redis tick window, which only
-   * retains an hour by configuration and holds nothing for symbols the stream
-   * was not covering.
-   */
-  private async priceMoves(since: Date): Promise<PriceMove[]> {
-    const bars = await this.db
-      .select({
-        symbol: barTable.symbol,
-        openTime: barTable.openTime,
-        open: barTable.open,
-        high: barTable.high,
-        low: barTable.low,
-        close: barTable.close,
-        volume: barTable.volume,
-      })
-      .from(barTable)
-      .where(and(eq(barTable.interval, '1m'), gte(barTable.openTime, since)))
-      .orderBy(barTable.symbol, barTable.openTime);
-
-    const bySymbol = new Map<string, PriceMove>();
-
-    for (const bar of bars) {
-      const existing = bySymbol.get(bar.symbol);
-
-      if (!existing) {
-        // Bars arrive ordered by open time, so the first one seen is the open.
-        bySymbol.set(bar.symbol, {
-          symbol: bar.symbol,
-          open: bar.open,
-          close: bar.close,
-          high: bar.high,
-          low: bar.low,
-          percentChange: percentChange(bar.open, bar.close),
-          volume: bar.volume,
-        });
-        continue;
-      }
-
-      existing.close = bar.close;
-      existing.high = Math.max(existing.high, bar.high);
-      existing.low = Math.min(existing.low, bar.low);
-      existing.volume += bar.volume;
-      existing.percentChange = percentChange(existing.open, existing.close);
-    }
-
-    // Biggest absolute move first: that is what a reader scans for.
-    return [...bySymbol.values()].sort(
-      (left, right) =>
-        Math.abs(right.percentChange ?? 0) - Math.abs(left.percentChange ?? 0),
-    );
-  }
-
-  /**
-   * Recent headlines, preferring articles that resolved to a ticker — those are
-   * about a company rather than about the market in general.
-   */
-  private async recentHeadlines(
-    since: Date,
-    limit: number,
-  ): Promise<DigestHeadline[]> {
-    const articles = await this.db
-      .select({
-        id: newsTable.id,
-        headline: newsTable.headline,
-        url: newsTable.url,
-        publishedAt: newsTable.publishedAt,
-        publisher: sourceTable.name,
-      })
-      .from(newsTable)
-      .leftJoin(sourceTable, eq(newsTable.sourceId, sourceTable.id))
-      .where(gte(newsTable.createdAt, since.toISOString()))
-      .orderBy(desc(newsTable.publishedAt))
-      // Over-fetch so the ticker-linked ones can be promoted ahead of the rest.
-      .limit(limit * 8);
-
-    if (articles.length === 0) return [];
-
-    const links = await this.db
-      .select({
-        newsId: tickerNewsTable.newsId,
-        symbol: tickerNewsTable.symbol,
-      })
-      .from(tickerNewsTable)
-      .where(
-        inArray(
-          tickerNewsTable.newsId,
-          articles.map((article) => article.id),
-        ),
-      );
-
-    const symbolsByNews = new Map<string, string[]>();
-    for (const link of links) {
-      const existing = symbolsByNews.get(link.newsId) ?? [];
-      existing.push(link.symbol);
-      symbolsByNews.set(link.newsId, existing);
-    }
-
-    const headlines: DigestHeadline[] = articles.map((article) => ({
-      headline: article.headline,
-      url: article.url,
-      publisher: article.publisher,
-      publishedAt: article.publishedAt,
-      symbols: symbolsByNews.get(article.id) ?? [],
-    }));
-
-    return headlines
-      .sort((left, right) => {
-        const linked =
-          Number(right.symbols.length > 0) - Number(left.symbols.length > 0);
-        if (linked !== 0) return linked;
-        return right.publishedAt.getTime() - left.publishedAt.getTime();
-      })
-      .slice(0, limit);
-  }
-
-  private async recentSignals(since: Date) {
-    return this.db
-      .select({
-        symbol: signalTable.symbol,
-        direction: signalTable.direction,
-        ruleName: ruleTable.name,
-      })
-      .from(signalTable)
-      .innerJoin(ruleTable, eq(signalTable.ruleId, ruleTable.id))
-      .where(gte(signalTable.triggeredAt, since))
-      .orderBy(desc(signalTable.triggeredAt))
-      .limit(20);
-  }
-
-  private async recentRecommendations(
-    since: Date,
-  ): Promise<DigestRecommendation[]> {
-    return this.db
-      .select({
-        symbol: recommendationTable.symbol,
-        mentionCount: recommendationTable.mentionCount,
-        kind: recommendationTable.kind,
-        percentChange: recommendationTable.percentChange,
-      })
-      .from(recommendationTable)
-      .where(gte(recommendationTable.createdAt, since.toISOString()))
-      .limit(10);
-  }
-
-  private async countArticles(since: Date): Promise<number> {
-    const rows = await this.db
-      .select({ id: newsTable.id })
-      .from(newsTable)
-      .where(gte(newsTable.createdAt, since.toISOString()));
-    return rows.length;
   }
 }

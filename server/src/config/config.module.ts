@@ -6,6 +6,7 @@ import { DatabaseConfigProvider } from './database.config';
 import { DiscoveryConfigProvider } from './discovery.config';
 import { IngestionConfigProvider } from './ingestion.config';
 import { MarketDataConfigProvider } from './market-data.config';
+import { NotificationConfigProvider } from './notification.config';
 import { RecommendationConfigProvider } from './recommendation.config';
 import { RedisConfigProvider } from './redis.config';
 import { SystemConfigProvider } from './system.config';
@@ -19,6 +20,7 @@ const configProviders = [
   SystemConfigProvider,
   MarketDataConfigProvider,
   IngestionConfigProvider,
+  NotificationConfigProvider,
   RecommendationConfigProvider,
   UniverseConfigProvider,
   DiscoveryConfigProvider,

@@ -1,4 +1,12 @@
-import { createHash } from 'node:crypto';
+import { headlineFingerprint } from '@/news/headline-fingerprint';
+
+// Re-exported so the AI layer's callers keep one import site for the reading
+// filter. The implementation lives in `news/` because `NewsService` stamps the
+// same fingerprint onto every row at ingest.
+export {
+  headlineFingerprint,
+  normalizeHeadline,
+} from '@/news/headline-fingerprint';
 
 /** Why an article was not worth sending to a model. */
 export type ReadingRejection =
@@ -104,35 +112,6 @@ export function readingRejection(
 export function hasCatalystPhrase(text: string): boolean {
   const lowered = text.toLowerCase();
   return CATALYST_PHRASES.some((phrase) => lowered.includes(phrase));
-}
-
-/**
- * A stable identity for a headline, ignoring the parts wires rewrite.
- *
- * Publisher prefixes ("Reuters -", "UPDATE 2-"), casing, punctuation and
- * whitespace all vary between syndicated copies of one story while the words do
- * not, so normalising those away collapses the copies onto one fingerprint.
- * Deliberately not fuzzy: near-duplicate detection by edit distance would need
- * to compare against every headline in the window, and exact-match-after-
- * normalisation catches the syndication case that actually costs money.
- */
-export function headlineFingerprint(headline: string): string {
-  return createHash('sha1').update(normalizeHeadline(headline)).digest('hex');
-}
-
-const WIRE_PREFIX =
-  /^(update\s*\d*|exclusive|breaking|correct(?:ed|ion)?)\s*[-:—]\s*/i;
-const PUBLISHER_PREFIX = /^[a-z0-9 .&']{2,20}\s+[-—]\s+/i;
-
-export function normalizeHeadline(headline: string): string {
-  return headline
-    .trim()
-    .replace(WIRE_PREFIX, '')
-    .replace(PUBLISHER_PREFIX, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9 ]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 /**
